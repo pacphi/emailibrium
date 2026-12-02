@@ -20,6 +20,15 @@ ignore = [
     "RUSTSEC-2024-0436",  # paste
     "RUSTSEC-2025-0134",  # rustls-pemfile 1.x
     "RUSTSEC-2024-0449",  # unsafe-libyaml via serde_yaml 0.9 + figment 0.10 (no patch exists)
+
+    # Bundled SQLite < 3.54 via sqlx 0.9.1 -> libsqlite3-sys 0.30; needs local
+    # write access to our data dir. Remove when sqlx ships libsqlite3-sys >= 0.39.
+    "RUSTSEC-2026-0459",
+
+    # Unmaintained (informational): chrono is used across sqlx/sea-orm/
+    # async-imap/rmcp/ruvector; pin-utils via async-imap. Revisit upstream.
+    "RUSTSEC-2026-0543",  # chrono
+    "RUSTSEC-2026-0441",  # pin-utils
 ]
 
 [yanked]
