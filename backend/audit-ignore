@@ -57,3 +57,17 @@ RUSTSEC-2026-0192
 # untrusted input. Exit: remove once serde_yaml is replaced (e.g. serde-saphyr)
 # and figment's YAML provider is swapped or figment drops serde_yaml.
 RUSTSEC-2024-0449
+# RUSTSEC-2026-0459 (CVE-2026-119375): bundled SQLite < 3.54.0 can return
+# stale page-cache memory when opening a db + -wal pair with mismatched page
+# sizes. Exploitable only by someone who can already write emailibrium's own
+# data directory. sqlx 0.9.1 (latest, Dec 2026) still pins libsqlite3-sys 0.30.
+# Remove once sqlx ships libsqlite3-sys >= 0.39 (SQLite 3.54).
+RUSTSEC-2026-0459
+# RUSTSEC-2026-0543: chrono unmaintained (informational, no CVE). Used directly
+# and by sqlx, sea-orm, sea-query, async-imap, rmcp, apalis-sql, schemars and
+# ruvector, so dropping our own use would not remove it. Revisit when sqlx and
+# sea-orm move to a maintained date crate.
+RUSTSEC-2026-0543
+# RUSTSEC-2026-0441: pin-utils unmaintained (informational, no CVE), via
+# async-imap 0.11. Remove when async-imap drops it.
+RUSTSEC-2026-0441

@@ -28,11 +28,16 @@ overrides:
   # GHSA-qhr7-859c-m2p7, GHSA-q2hr-2g5m-vwhr), supersedes the 5.0.9 pin above
   "brace-expansion@>=4.0.0 <5.0.12": "5.0.12"
   # ws < 8.21.0: memory-exhaustion DoS from tiny fragments (GHSA-96hv-2xvq-fx4p)
-  "ws@>=8.0.0 <8.21.0": "8.21.0"
+  # < 8.23.0: GHSA-37g9-w4hg-h9qr, supersedes the 8.21.0 pin above
+  "ws@>=8.0.0 <8.23.0": "8.23.1"
   "lodash@>=4.0.0 <=4.17.23": "4.18.1"
   # tar <= 7.5.20: gzip-bomb decompression DoS (GHSA-r292-9mhp-454m), supersedes
   # the prior 7.5.16 pin which itself patched GHSA-vmf3-w455-68vh
-  "tar@<7.5.21": "7.5.21"
+  # < 7.5.24: GHSA-ph3c-p786-j4rp, supersedes the 7.5.21 pin above. The other
+  # tar advisories open as of Dec 2026 are fixed only in tar 8.x (major).
+  "tar@<7.5.24": "7.5.24"
+  # cross-spawn < 7.1.0 (critical, via node-llama-cpp): GHSA-ghv9-86vm-4v8m
+  "cross-spawn@>=7.0.0 <7.1.0": "7.1.2"
   # @babel/core <= 7.29.0: arbitrary file read via sourceMappingURL comment (GHSA-4x5r-pxfx-6jf8)
   "@babel/core@<7.29.6": "7.29.7"
   # esbuild < 0.28.1: dev-server arbitrary file read + missing binary integrity check / RCE (GHSA-g7r4-m6w7-qqqr, GHSA-gv7w-rqvm-qjhr)
