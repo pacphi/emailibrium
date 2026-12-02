@@ -16,9 +16,9 @@ use rmcp::handler::server::router::prompt::PromptRouter;
 use rmcp::handler::server::router::tool::{ToolRoute, ToolRouter};
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{
-    CallToolResult, Content, GetPromptRequestParams, GetPromptResult, JsonObject,
-    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResult, ServerCapabilities, ServerInfo, Tool,
+    CallToolResponse, CallToolResult, ContentBlock, JsonObject, ListResourceTemplatesResult,
+    ListResourcesResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+    ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{prompt_handler, tool_handler, RoleServer, ServerHandler};
@@ -98,7 +98,7 @@ fn build_tool_router(registry: &Arc<ToolRegistry>) -> ToolRouter<EmailibriumMcpS
 async fn dispatch_call(
     tcc: ToolCallContext<'_, EmailibriumMcpServer>,
     name: &'static str,
-) -> Result<CallToolResult, rmcp::ErrorData> {
+) -> Result<CallToolResponse, rmcp::ErrorData> {
     let server = tcc.service;
     let args = tcc
         .arguments
@@ -109,9 +109,9 @@ async fn dispatch_call(
         .dispatch(server.ctx.clone(), name, args, CallSource::Mcp)
         .await
     {
-        Ok(value) => Ok(CallToolResult::success(vec![Content::text(
-            value.to_string(),
-        )])),
+        Ok(value) => {
+            Ok(CallToolResult::success(vec![ContentBlock::text(value.to_string())]).into())
+        }
         Err(e) => Err(failure(e)),
     }
 }
@@ -122,6 +122,10 @@ async fn dispatch_call(
 /// and MCP defines nothing for this case, so a client that needs to tell "back
 /// off and retry" from "your request was wrong" needs a code of our own.
 pub(crate) const RATE_LIMITED: rmcp::model::ErrorCode = rmcp::model::ErrorCode(-32001);
+/// Distinct from [`RATE_LIMITED`] for the same reason it exists: a client
+/// that sees this code knows to seek approval and retry with identical
+/// arguments, not back off and retry blindly.
+pub(crate) const CONFIRMATION_REQUIRED: rmcp::model::ErrorCode = rmcp::model::ErrorCode(-32002);
 
 /// Map a failed tool call onto a JSON-RPC error.
 ///
@@ -134,7 +138,17 @@ pub(crate) const RATE_LIMITED: rmcp::model::ErrorCode = rmcp::model::ErrorCode(-
 ///
 /// The code carries the variant, since `Display` prints only the message.
 fn failure(error: ToolError) -> rmcp::ErrorData {
-    let data = Some(serde_json::json!({ "kind": error.kind() }));
+    // `confirmation_id` is structured data, not something a client should
+    // have to parse out of the human-readable message — it's the one field
+    // a caller actually needs to act on (request approval, then retry with
+    // identical arguments).
+    let data = match &error {
+        ToolError::ConfirmationRequired(id) => {
+            serde_json::json!({ "kind": error.kind(), "confirmation_id": id })
+        }
+        _ => serde_json::json!({ "kind": error.kind() }),
+    };
+    let data = Some(data);
     let message = error.to_string();
 
     match error {
@@ -142,6 +156,9 @@ fn failure(error: ToolError) -> rmcp::ErrorData {
         ToolError::NotFound(_) => rmcp::ErrorData::resource_not_found(message, data),
         ToolError::Denied(_) => rmcp::ErrorData::invalid_request(message, data),
         ToolError::RateLimited(_) => rmcp::ErrorData::new(RATE_LIMITED, message, data),
+        ToolError::ConfirmationRequired(_) => {
+            rmcp::ErrorData::new(CONFIRMATION_REQUIRED, message, data)
+        }
         // The caller-facing message is already generic — `db_error` logs the
         // underlying failure and returns "{operation} failed" — so nothing
         // here leaks backing-store detail.
@@ -152,8 +169,8 @@ fn failure(error: ToolError) -> rmcp::ErrorData {
 }
 
 fn boxed<'a>(
-    fut: impl std::future::Future<Output = Result<CallToolResult, rmcp::ErrorData>> + Send + 'a,
-) -> BoxFuture<'a, Result<CallToolResult, rmcp::ErrorData>> {
+    fut: impl std::future::Future<Output = Result<CallToolResponse, rmcp::ErrorData>> + Send + 'a,
+) -> BoxFuture<'a, Result<CallToolResponse, rmcp::ErrorData>> {
     Box::pin(fut)
 }
 
@@ -176,8 +193,8 @@ fn input_schema(schema: &serde_json::Value) -> Arc<JsonObject> {
 #[tool_handler(router = self.tool_router)]
 #[prompt_handler(router = self.prompt_router)]
 impl ServerHandler for EmailibriumMcpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_prompts()
@@ -213,8 +230,10 @@ impl ServerHandler for EmailibriumMcpServer {
         &self,
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, rmcp::ErrorData> {
-        resources::read_resource(&self.ctx, &self.registry, &request.uri).await
+    ) -> Result<ReadResourceResponse, rmcp::ErrorData> {
+        resources::read_resource(&self.ctx, &self.registry, &request.uri)
+            .await
+            .map(Into::into)
     }
 }
 

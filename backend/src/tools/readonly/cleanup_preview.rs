@@ -13,10 +13,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use sqlx::Row;
 
 use super::params::PreviewCleanupPlanRequest;
-use super::{validate_limit, validate_user_id, validate_uuid};
+use super::{validate_limit, validate_uuid};
 use crate::cleanup::domain::builder::PlanBuilder;
 use crate::cleanup::domain::classifier::RiskClassifier;
 use crate::cleanup::domain::operation::{
@@ -28,10 +27,12 @@ use crate::cleanup::domain::plan::{
 use crate::cleanup::domain::ports::{
     AccountStateProvider, ClusterRepository, EmailRepository, RuleEvaluator, SubscriptionRepository,
 };
-use crate::cleanup::repository::{
-    SqlxAccountStateProvider, SqlxClusterRepository, SqlxEmailRepository, SqlxRuleEvaluator,
-    SqlxSubscriptionRepository,
+use crate::cleanup::repository::adapters::{
+    SeaOrmAccountStateProvider, SeaOrmClusterRepository, SeaOrmEmailRepository,
+    SeaOrmRuleEvaluator, SeaOrmSubscriptionRepository,
 };
+use crate::db::entities::connected_accounts;
+use crate::db::Database;
 use crate::tools::{ToolContext, ToolError};
 
 /// Build a cleanup plan in memory and summarize it without persisting.
@@ -39,13 +40,17 @@ pub async fn preview_cleanup_plan(
     ctx: Arc<ToolContext>,
     req: PreviewCleanupPlanRequest,
 ) -> Result<Value, ToolError> {
-    let user_id = req.user_id.clone();
-    validate_user_id(&user_id).map_err(ToolError::Invalid)?;
+    // Owner comes from the authenticated caller, never from a request field
+    // (milestone 0.6 — see `crate::principal`). `user_id` used to be a plain
+    // string the caller supplied directly; it's gone from the schema now, and
+    // `#[serde(deny_unknown_fields)]` on the request rejects a caller that
+    // still sends it rather than silently ignoring the field.
+    let user_id = ctx.principal.as_str().to_string();
     let sample_limit = validate_limit(req.sample_limit.unwrap_or(10), 50) as usize;
 
     let selections = build_selections(req).map_err(ToolError::Invalid)?;
 
-    let builder = plan_builder(ctx.pool())
+    let builder = plan_builder(&ctx.db)
         .await
         .map_err(|e| super::db_error("Preparing the cleanup plan builder", e))?;
 
@@ -78,42 +83,55 @@ pub async fn preview_cleanup_plan(
     }))
 }
 
-/// Assemble a `PlanBuilder` over the read-only SQLx adapters.
+/// `(id, provider)` projection of a `connected_accounts` row.
+#[derive(sea_orm::FromQueryResult)]
+struct AccountProviderRow {
+    id: String,
+    provider: String,
+}
+
+/// Assemble a `PlanBuilder` over the read-only adapters.
 ///
-/// Mirrors the REST wiring helper (`cleanup/api/plan.rs`), but takes a pool
-/// rather than `AppState`: the plan-build path needs nothing else, and
-/// depending only on the pool keeps this tool reachable from the library
+/// Mirrors the REST wiring helper (`cleanup/api/plan.rs`), but takes a `Database`
+/// rather than `AppState`: the plan-build path needs nothing else, and depending
+/// only on the `Database` handle keeps this tool reachable from the library
 /// crate once `cleanup::{domain, repository}` move there.
-async fn plan_builder(pool: &sqlx::SqlitePool) -> Result<PlanBuilder, sqlx::Error> {
+async fn plan_builder(db: &Database) -> Result<PlanBuilder, sea_orm::DbErr> {
+    use sea_orm::{EntityTrait, QuerySelect};
+
     // Load per-account providers up front so the lookup closure stays sync.
-    let rows = sqlx::query("SELECT id, provider FROM connected_accounts")
-        .fetch_all(pool)
+    // One typed projection for both backends (ADR-036) — the former
+    // `match Database::Sqlite/Postgres` around the fetch is gone.
+    let rows = connected_accounts::Entity::find()
+        .select_only()
+        .column(connected_accounts::Column::Id)
+        .column(connected_accounts::Column::Provider)
+        .into_model::<AccountProviderRow>()
+        .all(&db.sea_orm())
         .await?;
 
     let provider_map: Arc<HashMap<String, Provider>> = Arc::new(
-        rows.iter()
-            .map(|r| {
-                let id: String = r.get("id");
-                let provider: String = r.get("provider");
-                let provider = match provider.as_str() {
+        rows.into_iter()
+            .map(|row| {
+                let provider = match row.provider.as_str() {
                     "outlook" => Provider::Outlook,
                     "imap" => Provider::Imap,
                     "pop3" => Provider::Pop3,
                     _ => Provider::Gmail,
                 };
-                (id, provider)
+                (row.id, provider)
             })
             .collect(),
     );
 
     Ok(PlanBuilder {
-        emails: Arc::new(SqlxEmailRepository { pool: pool.clone() }) as Arc<dyn EmailRepository>,
-        subs: Arc::new(SqlxSubscriptionRepository { pool: pool.clone() })
+        emails: Arc::new(SeaOrmEmailRepository { db: db.clone() }) as Arc<dyn EmailRepository>,
+        subs: Arc::new(SeaOrmSubscriptionRepository { db: db.clone() })
             as Arc<dyn SubscriptionRepository>,
-        clusters: Arc::new(SqlxClusterRepository { pool: pool.clone() })
+        clusters: Arc::new(SeaOrmClusterRepository { db: db.clone() })
             as Arc<dyn ClusterRepository>,
-        rules: Arc::new(SqlxRuleEvaluator { pool: pool.clone() }) as Arc<dyn RuleEvaluator>,
-        accounts: Arc::new(SqlxAccountStateProvider { pool: pool.clone() })
+        rules: Arc::new(SeaOrmRuleEvaluator { db: db.clone() }) as Arc<dyn RuleEvaluator>,
+        accounts: Arc::new(SeaOrmAccountStateProvider { db: db.clone() })
             as Arc<dyn AccountStateProvider>,
         classifier: Arc::new(RiskClassifier::new()),
         provider_for: Arc::new(move |account_id: &str| {

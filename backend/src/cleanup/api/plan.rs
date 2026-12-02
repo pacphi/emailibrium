@@ -33,10 +33,13 @@ use crate::cleanup::domain::plan::{CleanupPlan, PlanId, WizardSelections};
 use crate::cleanup::domain::ports::{
     AccountStateProvider, ClusterRepository, EmailRepository, RuleEvaluator, SubscriptionRepository,
 };
-use crate::cleanup::repository::{
-    CleanupPlanRepository, OpsFilter, SqlxAccountStateProvider, SqlxClusterRepository,
-    SqlxEmailRepository, SqlxRuleEvaluator, SqlxSubscriptionRepository,
+use crate::cleanup::repository::adapters::{
+    SeaOrmAccountStateProvider, SeaOrmClusterRepository, SeaOrmEmailRepository,
+    SeaOrmRuleEvaluator, SeaOrmSubscriptionRepository,
 };
+use crate::cleanup::repository::{CleanupPlanRepository, OpsFilter};
+use crate::db::entities::connected_accounts;
+use crate::principal::Principal;
 use crate::AppState;
 
 pub fn routes() -> Router<AppState> {
@@ -60,12 +63,6 @@ pub struct ErrorBody {
     pub message: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UserQuery {
-    pub user_id: String,
-}
-
 fn err(code: StatusCode, error: &str, message: &str) -> (StatusCode, Json<ErrorBody>) {
     (
         code,
@@ -76,38 +73,50 @@ fn err(code: StatusCode, error: &str, message: &str) -> (StatusCode, Json<ErrorB
     )
 }
 
-async fn build_plan_builder(state: &AppState) -> Result<PlanBuilder, sqlx::Error> {
-    let pool = state.db.pool.clone();
+/// `(id, provider)` projection of a `connected_accounts` row.
+#[derive(sea_orm::FromQueryResult)]
+struct AccountProviderRow {
+    id: String,
+    provider: String,
+}
 
-    // Load per-account providers once so the closure is sync.
-    let rows = sqlx::query("SELECT id, provider FROM connected_accounts")
-        .fetch_all(&pool)
+async fn build_plan_builder(state: &AppState) -> Result<PlanBuilder, sea_orm::DbErr> {
+    use sea_orm::{EntityTrait, QuerySelect};
+
+    let db = (*state.db).clone();
+
+    // Load per-account providers once so the closure is sync. One typed
+    // projection for both backends (ADR-036), read through the SeaORM handle
+    // `AppState` already carries.
+    let rows = connected_accounts::Entity::find()
+        .select_only()
+        .column(connected_accounts::Column::Id)
+        .column(connected_accounts::Column::Provider)
+        .into_model::<AccountProviderRow>()
+        .all(&state.orm)
         .await?;
     let provider_map: Arc<HashMap<String, Provider>> = Arc::new(
-        rows.iter()
-            .map(|r| {
-                use sqlx::Row;
-                let id: String = r.get("id");
-                let prov: String = r.get("provider");
-                let p = match prov.as_str() {
+        rows.into_iter()
+            .map(|row| {
+                let p = match row.provider.as_str() {
                     "outlook" => Provider::Outlook,
                     "imap" => Provider::Imap,
                     "pop3" => Provider::Pop3,
                     _ => Provider::Gmail,
                 };
-                (id, p)
+                (row.id, p)
             })
             .collect(),
     );
 
     Ok(PlanBuilder {
-        emails: Arc::new(SqlxEmailRepository { pool: pool.clone() }) as Arc<dyn EmailRepository>,
-        subs: Arc::new(SqlxSubscriptionRepository { pool: pool.clone() })
+        emails: Arc::new(SeaOrmEmailRepository { db: db.clone() }) as Arc<dyn EmailRepository>,
+        subs: Arc::new(SeaOrmSubscriptionRepository { db: db.clone() })
             as Arc<dyn SubscriptionRepository>,
-        clusters: Arc::new(SqlxClusterRepository { pool: pool.clone() })
+        clusters: Arc::new(SeaOrmClusterRepository { db: db.clone() })
             as Arc<dyn ClusterRepository>,
-        rules: Arc::new(SqlxRuleEvaluator { pool: pool.clone() }) as Arc<dyn RuleEvaluator>,
-        accounts: Arc::new(SqlxAccountStateProvider { pool }) as Arc<dyn AccountStateProvider>,
+        rules: Arc::new(SeaOrmRuleEvaluator { db: db.clone() }) as Arc<dyn RuleEvaluator>,
+        accounts: Arc::new(SeaOrmAccountStateProvider { db }) as Arc<dyn AccountStateProvider>,
         classifier: Arc::new(RiskClassifier::new()),
         provider_for: Arc::new(move |account_id: &str| {
             *provider_map.get(account_id).unwrap_or(&Provider::Gmail)
@@ -119,12 +128,6 @@ async fn build_plan_builder(state: &AppState) -> Result<PlanBuilder, sqlx::Error
 // ---------------------------------------------------------------------------
 // POST /plan
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreatePlanQuery {
-    pub user_id: String,
-}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -139,16 +142,9 @@ pub struct CreatePlanResponse {
 
 async fn create_plan(
     State(state): State<AppState>,
-    Query(q): Query<CreatePlanQuery>,
     Json(selections): Json<WizardSelections>,
 ) -> Result<(StatusCode, Json<CreatePlanResponse>), (StatusCode, Json<ErrorBody>)> {
-    if q.user_id.trim().is_empty() {
-        return Err(err(
-            StatusCode::BAD_REQUEST,
-            "invalid_user",
-            "userId required",
-        ));
-    }
+    let user_id = Principal::local_operator();
     let builder = build_plan_builder(&state).await.map_err(|e| {
         err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -157,13 +153,16 @@ async fn create_plan(
         )
     })?;
     let build_started = std::time::Instant::now();
-    let plan: CleanupPlan = builder.build(&q.user_id, selections).await.map_err(|e| {
-        err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "build_failed",
-            &e.to_string(),
-        )
-    })?;
+    let plan: CleanupPlan = builder
+        .build(user_id.as_str(), selections)
+        .await
+        .map_err(|e| {
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "build_failed",
+                &e.to_string(),
+            )
+        })?;
     let build_duration_ms = build_started.elapsed().as_millis() as u64;
     state.cleanup_plan_repo.save(&plan).await.map_err(|e| {
         err(
@@ -176,7 +175,7 @@ async fn create_plan(
     state.cleanup_telemetry.emit(
         crate::cleanup::telemetry::CleanupTelemetryEvent::CleanupPlanBuilt {
             plan_id: plan.id,
-            user_id_hash: crate::cleanup::telemetry::hash_user_id(&q.user_id),
+            user_id_hash: crate::cleanup::telemetry::hash_user_id(user_id.as_str()),
             total_operations: plan.totals.total_operations,
             risk_low: plan.risk.low,
             risk_medium: plan.risk.medium,
@@ -206,11 +205,10 @@ async fn create_plan(
 async fn get_plan(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    Query(q): Query<UserQuery>,
 ) -> Result<Json<CleanupPlan>, (StatusCode, Json<ErrorBody>)> {
     let plan = state
         .cleanup_plan_repo
-        .load(&q.user_id, id)
+        .load(Principal::local_operator().as_str(), id)
         .await
         .map_err(|e| {
             err(
@@ -230,15 +228,24 @@ async fn get_plan(
 async fn cancel_plan(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    Query(_q): Query<UserQuery>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    state.cleanup_plan_repo.cancel(id).await.map_err(|e| {
-        err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "cancel_failed",
-            &e.to_string(),
-        )
-    })?;
+    state
+        .cleanup_plan_repo
+        .cancel(Principal::local_operator().as_str(), id)
+        .await
+        .map_err(|e| match &e {
+            crate::cleanup::domain::ports::RepoError::Conflict(_) => {
+                err(StatusCode::CONFLICT, "plan_claimed", &e.to_string())
+            }
+            crate::cleanup::domain::ports::RepoError::NotFound => {
+                err(StatusCode::NOT_FOUND, "not_found", &e.to_string())
+            }
+            _ => err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cancel_failed",
+                &e.to_string(),
+            ),
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -276,7 +283,13 @@ async fn list_operations(
     };
     let (items, next_cursor) = state
         .cleanup_plan_repo
-        .list_operations(id, filter, q.cursor, limit)
+        .list_operations(
+            Principal::local_operator().as_str(),
+            id,
+            filter,
+            q.cursor,
+            limit,
+        )
         .await
         .map_err(|e| {
             err(
@@ -313,7 +326,7 @@ async fn sample_operations(
     let n = q.n.unwrap_or(5).min(20);
     let email_ids = state
         .cleanup_plan_repo
-        .sample_operations(id, &q.source, n)
+        .sample_operations(Principal::local_operator().as_str(), id, &q.source, n)
         .await
         .map_err(|e| {
             err(
@@ -332,7 +345,6 @@ async fn sample_operations(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefreshQuery {
-    pub user_id: String,
     pub account_id: String,
 }
 
@@ -341,9 +353,9 @@ async fn refresh_account(
     Path(id): Path<Uuid>,
     Query(q): Query<RefreshQuery>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    // Phase C race guard: reject if a job is currently running for this
-    // plan. Otherwise refresh would delete rows whose `applied_at` was
-    // already written, corrupting the audit trail (DDD-008 addendum).
+    // This local check is only an early hint. The repository acquires a
+    // persistent claim for the whole refresh, including across server instances
+    // and the interval before a new apply job publishes its channel.
     if state.apply_orchestrator.is_running_for_plan(id).await {
         return Err(err(
             StatusCode::CONFLICT,
@@ -355,18 +367,26 @@ async fn refresh_account(
         .cleanup_plan_repo
         .replace_account_rows(id, &q.account_id, Vec::new())
         .await
-        .map_err(|e| {
-            err(
+        .map_err(|e| match &e {
+            crate::cleanup::domain::ports::RepoError::Conflict(_) => {
+                err(StatusCode::CONFLICT, "plan_claimed", &e.to_string())
+            }
+            crate::cleanup::domain::ports::RepoError::NotFound => {
+                err(StatusCode::NOT_FOUND, "not_found", &e.to_string())
+            }
+            _ => err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "refresh_failed",
                 &e.to_string(),
-            )
+            ),
         })?;
     // Phase D telemetry — hashed ids only.
     state.cleanup_telemetry.emit(
         crate::cleanup::telemetry::CleanupTelemetryEvent::CleanupPlanRefreshed {
             plan_id: id,
-            user_id_hash: crate::cleanup::telemetry::hash_user_id(&q.user_id),
+            user_id_hash: crate::cleanup::telemetry::hash_user_id(
+                Principal::local_operator().as_str(),
+            ),
             account_id_hash: crate::cleanup::telemetry::hash_account_id(&q.account_id),
             reason: "manual".to_string(),
         },
@@ -381,7 +401,6 @@ async fn refresh_account(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListPlansQuery {
-    pub user_id: String,
     pub status: Option<String>,
     pub limit: Option<u32>,
 }
@@ -400,7 +419,7 @@ async fn list_plans(
     let limit = q.limit.unwrap_or(20).min(100);
     let items = state
         .cleanup_plan_repo
-        .list_by_user(&q.user_id, status, limit)
+        .list_by_user(Principal::local_operator().as_str(), status, limit)
         .await
         .map_err(|e| {
             err(

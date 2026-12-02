@@ -42,15 +42,21 @@ One incidental exception: the backend also reads the OS-standard `HOME` variable
 when `generative.builtin.cache_dir` isn't set. It isn't an Emailibrium-specific config knob and
 has no `EMAILIBRIUM_` equivalent.
 
+The backend also reads `OAUTH_ENCRYPTION_KEY` directly (`backend/src/main.rs`). This is the key
+that encrypts stored OAuth credentials. It is the last fallback: the variable named by
+`security.encryption_key_env` wins, then `encryption.master_password`, then `OAUTH_ENCRYPTION_KEY`.
+Docker Compose delivers it from the mounted `oauth_encryption_key` secret through
+`backend/entrypoint.sh`. See [Local Engine Access](security/local-engine-access.md).
+
 ## Complete Key Reference
 
 ### Top-Level
 
-| Key            | Type   | Default                          | Env Override               | Description                                                                                                                                     |
-| -------------- | ------ | -------------------------------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `host`         | String | `127.0.0.1`                      | `EMAILIBRIUM_HOST`         | Server bind address                                                                                                                             |
-| `port`         | u16    | `8080`                           | `EMAILIBRIUM_PORT`         | Server listen port                                                                                                                              |
-| `database_url` | String | `sqlite:emailibrium.db?mode=rwc` | `EMAILIBRIUM_DATABASE_URL` | SQLite connection URL -- `postgres://` is not yet supported, see [Deployment Guide](deployment-guide.md#database-strategy-sqlite-vs-postgresql) |
+| Key            | Type   | Default                          | Env Override               | Description                                                                                                                                                                                                                                                         |
+| -------------- | ------ | -------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `host`         | String | `127.0.0.1`                      | `EMAILIBRIUM_HOST`         | Server bind address                                                                                                                                                                                                                                                 |
+| `port`         | u16    | `8080`                           | `EMAILIBRIUM_PORT`         | Server listen port                                                                                                                                                                                                                                                  |
+| `database_url` | String | `sqlite:emailibrium.db?mode=rwc` | `EMAILIBRIUM_DATABASE_URL` | Connection URL. The scheme selects the backend: `sqlite:emailibrium.db?mode=rwc` or `postgres://emailibrium:PASSWORD@postgres:5432/emailibrium` (`postgresql://` also accepted). See [Deployment Guide](deployment-guide.md#database-strategy-sqlite-vs-postgresql) |
 
 ### Store (`store.*`)
 

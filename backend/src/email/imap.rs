@@ -332,6 +332,118 @@ impl ImapProvider {
         Ok((session, mailbox.exists))
     }
 
+    /// Move one message (by UID) out of the currently selected mailbox into
+    /// `target`, touching no other message. Uses `UID MOVE` (RFC 6851) when
+    /// the server has it, else `UID COPY` + `\Deleted` + `UID EXPUNGE`
+    /// (UIDPLUS, RFC 4315).
+    ///
+    /// A server with neither (iCloud is reported to lack MOVE, and sources
+    /// disagree on UIDPLUS) falls back to a plain `EXPUNGE`, which erases
+    /// every `\Deleted` message in the mailbox. That is only done when a
+    /// `UID SEARCH DELETED` shows no other message is marked: checked before
+    /// copying (refuse with nothing changed) and again just before the
+    /// expunge (unflag ours and refuse). A message another client flags in
+    /// the instant between the last check and the expunge is still lost.
+    async fn move_uid(
+        session: &mut ImapSession,
+        uid: &str,
+        target: &str,
+    ) -> Result<(), ProviderError> {
+        let caps = session
+            .capabilities()
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("CAPABILITY failed: {e}")))?;
+
+        if caps.has_str("MOVE") {
+            return session.uid_mv(uid, target).await.map_err(|e| {
+                ProviderError::RequestFailed(format!("UID MOVE to '{target}' failed: {e}"))
+            });
+        }
+        if !caps.has_str("UIDPLUS") {
+            let ours: u32 = uid.parse().map_err(|_| {
+                ProviderError::RequestFailed(format!(
+                    "server supports neither MOVE nor UIDPLUS; can only move a single UID, got '{uid}'"
+                ))
+            })?;
+            Self::ensure_only_deleted(session, None, uid).await?;
+
+            session.uid_copy(uid, target).await.map_err(|e| {
+                ProviderError::RequestFailed(format!("UID COPY to '{target}' failed: {e}"))
+            })?;
+            Self::store_deleted(session, uid, "+FLAGS").await?;
+
+            if let Err(e) = Self::ensure_only_deleted(session, Some(ours), uid).await {
+                Self::store_deleted(session, uid, "-FLAGS").await?;
+                return Err(ProviderError::RequestFailed(format!(
+                    "{e}; UID {uid} was already copied to '{target}' and left in place"
+                )));
+            }
+
+            session
+                .expunge()
+                .await
+                .map_err(|e| ProviderError::RequestFailed(format!("EXPUNGE failed: {e}")))?
+                .try_collect::<Vec<u32>>()
+                .await
+                .map_err(|e| ProviderError::RequestFailed(format!("EXPUNGE stream failed: {e}")))?;
+            return Ok(());
+        }
+
+        session.uid_copy(uid, target).await.map_err(|e| {
+            ProviderError::RequestFailed(format!("UID COPY to '{target}' failed: {e}"))
+        })?;
+        Self::store_deleted(session, uid, "+FLAGS").await?;
+
+        session
+            .uid_expunge(uid)
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("UID EXPUNGE failed: {e}")))?
+            .try_collect::<Vec<u32>>()
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("UID EXPUNGE stream failed: {e}")))?;
+
+        Ok(())
+    }
+
+    /// Refuse unless the set of `\Deleted` messages in the selected mailbox
+    /// is exactly `expected` (none, or only our own UID) — the precondition
+    /// for a plain `EXPUNGE` to erase nothing else.
+    async fn ensure_only_deleted(
+        session: &mut ImapSession,
+        expected: Option<u32>,
+        uid: &str,
+    ) -> Result<(), ProviderError> {
+        let deleted = session
+            .uid_search("DELETED")
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("UID SEARCH DELETED failed: {e}")))?;
+        let others = deleted.iter().filter(|d| Some(**d) != expected).count();
+        if others > 0 {
+            return Err(ProviderError::RequestFailed(format!(
+                "server supports neither MOVE nor UIDPLUS and {others} other message(s) in \
+                 this mailbox are marked \\Deleted; refusing to move UID {uid} because a \
+                 plain EXPUNGE would erase them"
+            )));
+        }
+        Ok(())
+    }
+
+    /// `UID STORE <uid> {+FLAGS|-FLAGS} (\Deleted)`.
+    async fn store_deleted(
+        session: &mut ImapSession,
+        uid: &str,
+        op: &str,
+    ) -> Result<(), ProviderError> {
+        session
+            .uid_store(uid, format!("{op} (\\Deleted)"))
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("STORE \\Deleted failed: {e}")))?
+            .try_collect::<Vec<async_imap::types::Fetch>>()
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("STORE stream failed: {e}")))?;
+        Ok(())
+    }
+
     /// Parse an `async_imap::types::Fetch` result into our domain `EmailMessage`.
     fn parse_fetched(fetch: &async_imap::types::Fetch) -> Option<EmailMessage> {
         let uid = fetch.uid?;
@@ -406,12 +518,14 @@ impl ImapProvider {
         // Extract List-Unsubscribe headers via mail-parser's built-in support.
         let list_unsubscribe = extract_header_text(&parsed, "List-Unsubscribe");
         let list_unsubscribe_post = extract_header_text(&parsed, "List-Unsubscribe-Post");
+        let cc = extract_cc(&parsed);
 
         Some(EmailMessage {
             id: uid.to_string(),
             thread_id: parsed.message_id().map(|s| s.to_string()),
             from,
             to,
+            cc,
             subject,
             snippet,
             body: body_text,
@@ -421,6 +535,196 @@ impl ImapProvider {
             is_read,
             list_unsubscribe,
             list_unsubscribe_post,
+        })
+    }
+
+    /// Parse a header-only `async_imap::types::Fetch` result (from a
+    /// `BODY.PEEK[HEADER]` fetch) into an `EmailMessage` with no body.
+    ///
+    /// Mirrors `parse_fetched` but reads `fetch.header()` instead of
+    /// `fetch.body()`, deliberately duplicated rather than shared so that
+    /// `parse_fetched` (and the full-body fetch path it serves) is untouched.
+    fn parse_fetched_headers(fetch: &async_imap::types::Fetch) -> Option<EmailMessage> {
+        let uid = fetch.uid?;
+
+        let header_bytes = fetch.header()?;
+        let parsed = mail_parser::MessageParser::default().parse(header_bytes)?;
+
+        let from = parsed
+            .from()
+            .and_then(|addr| {
+                addr.iter().next().and_then(|a| {
+                    a.address
+                        .as_deref()
+                        .map(|s| s.to_string())
+                        .or_else(|| a.name.as_deref().map(|s| s.to_string()))
+                })
+            })
+            .unwrap_or_default();
+
+        let to: Vec<String> = parsed
+            .to()
+            .map(|addr| {
+                addr.iter()
+                    .filter_map(|a| a.address.as_deref().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let subject = parsed.subject().unwrap_or("").to_string();
+
+        let date = parsed
+            .date()
+            .and_then(|dt| Utc.timestamp_opt(dt.to_timestamp(), 0).single())
+            .unwrap_or_else(Utc::now);
+
+        let is_read = fetch
+            .flags()
+            .any(|f| matches!(f, async_imap::types::Flag::Seen));
+        let is_flagged = fetch
+            .flags()
+            .any(|f| matches!(f, async_imap::types::Flag::Flagged));
+
+        let mut labels: Vec<String> = fetch
+            .flags()
+            .map(|f| match f {
+                async_imap::types::Flag::Seen => "\\Seen".to_string(),
+                async_imap::types::Flag::Answered => "\\Answered".to_string(),
+                async_imap::types::Flag::Flagged => "\\Flagged".to_string(),
+                async_imap::types::Flag::Deleted => "\\Deleted".to_string(),
+                async_imap::types::Flag::Draft => "\\Draft".to_string(),
+                async_imap::types::Flag::Recent => "\\Recent".to_string(),
+                async_imap::types::Flag::MayCreate => "\\*".to_string(),
+                async_imap::types::Flag::Custom(ref cow) => cow.to_string(),
+            })
+            .collect();
+
+        if is_flagged && !labels.contains(&"STARRED".to_string()) {
+            labels.push("STARRED".to_string());
+        }
+
+        let list_unsubscribe = extract_header_text(&parsed, "List-Unsubscribe");
+        let list_unsubscribe_post = extract_header_text(&parsed, "List-Unsubscribe-Post");
+        let cc = extract_cc(&parsed);
+
+        Some(EmailMessage {
+            id: uid.to_string(),
+            thread_id: parsed.message_id().map(|s| s.to_string()),
+            from,
+            to,
+            cc,
+            subject,
+            snippet: String::new(),
+            body: None,
+            body_html: None,
+            labels,
+            date,
+            is_read,
+            list_unsubscribe,
+            list_unsubscribe_post,
+        })
+    }
+
+    /// List message headers only (From/To/Subject/Date/flags/List-Unsubscribe),
+    /// never the body, via `BODY.PEEK[HEADER]`.
+    ///
+    /// Unlike `list_messages`, this (a) never transfers body bytes over the
+    /// wire, matching the mail-agent plan's "headers only, never bodies"
+    /// principle, and (b) never marks a message `\Seen` as a side effect,
+    /// because `PEEK` suppresses that (plain `BODY[HEADER]`/`RFC822.HEADER`
+    /// would not). Milestone 1's header-rule Kind classifier uses this
+    /// instead of `list_messages`.
+    pub async fn list_message_headers(
+        &self,
+        params: &ListParams,
+    ) -> Result<EmailPage, ProviderError> {
+        self.validate_config()?;
+
+        let (mut session, exists) = self.connect_and_select().await?;
+
+        let mut criteria = Vec::new();
+        if let Some(ref label) = params.label {
+            criteria.push(format!("KEYWORD {label}"));
+        }
+        if let Some(ref query) = params.query {
+            criteria.push(format!("TEXT \"{query}\""));
+        }
+        let search_str = if criteria.is_empty() {
+            "ALL".to_string()
+        } else {
+            criteria.join(" ")
+        };
+
+        let uids = session
+            .uid_search(&search_str)
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("UID SEARCH failed: {e}")))?;
+
+        let mut uid_list: Vec<u32> = uids.into_iter().collect();
+        uid_list.sort_unstable_by(|a, b| b.cmp(a));
+
+        let start_after: u32 = params
+            .page_token
+            .as_ref()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(u32::MAX);
+
+        let paginated: Vec<u32> = uid_list
+            .into_iter()
+            .filter(|&uid| uid < start_after)
+            .take(params.max_results as usize + 1)
+            .collect();
+
+        let has_more = paginated.len() > params.max_results as usize;
+        let fetch_uids: Vec<u32> = paginated
+            .into_iter()
+            .take(params.max_results as usize)
+            .collect();
+
+        if fetch_uids.is_empty() {
+            let _ = session.logout().await;
+            return Ok(EmailPage {
+                messages: vec![],
+                next_page_token: None,
+                result_size_estimate: Some(exists),
+            });
+        }
+
+        let next_page_token = if has_more {
+            fetch_uids.last().map(|uid| uid.to_string())
+        } else {
+            None
+        };
+
+        let uid_set = fetch_uids
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+
+        debug!(uid_set = %uid_set, count = fetch_uids.len(), "Fetching IMAP message headers (no body)");
+
+        let fetches = session
+            .uid_fetch(&uid_set, "(FLAGS BODY.PEEK[HEADER])")
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("UID FETCH failed: {e}")))?;
+
+        let raw_messages: Vec<_> = fetches
+            .try_collect()
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("FETCH stream failed: {e}")))?;
+
+        let messages: Vec<EmailMessage> = raw_messages
+            .iter()
+            .filter_map(Self::parse_fetched_headers)
+            .collect();
+
+        let _ = session.logout().await;
+
+        Ok(EmailPage {
+            messages,
+            next_page_token,
+            result_size_estimate: Some(exists),
         })
     }
 
@@ -563,25 +867,44 @@ impl ImapProvider {
 
 /// Extract a header value as text from a parsed message.
 fn extract_header_text(msg: &mail_parser::Message<'_>, name: &str) -> Option<String> {
-    use mail_parser::HeaderName;
-
-    msg.header_values(HeaderName::Other(name.into()))
-        .find_map(|hv| match hv {
-            mail_parser::HeaderValue::Text(t) => Some(t.to_string()),
-            mail_parser::HeaderValue::Address(addr) => {
-                // List-Unsubscribe may be parsed as an address list.
-                let urls: Vec<String> = addr
-                    .iter()
-                    .filter_map(|a| a.address.as_deref().map(|s| s.to_string()))
-                    .collect();
-                if urls.is_empty() {
-                    None
-                } else {
-                    Some(urls.join(", "))
-                }
+    // `name` must be passed as-is (not wrapped in `HeaderName::Other`):
+    // mail-parser recognizes well-known headers like `List-Unsubscribe` as
+    // typed `HeaderName` variants (`HeaderName::ListUnsubscribe`, stored
+    // and matched as that variant, never as `Other`), via
+    // `HeaderName::parse` through the `From<&str>` impl `header_values`
+    // accepts. Forcing `Other` here, as a prior version of this function
+    // did, silently never matches any header mail-parser recognizes by
+    // name — found via milestone 1's golden-mailbox fixtures, which were
+    // the first test to round-trip a real `List-Unsubscribe` header
+    // through this exact path end-to-end.
+    msg.header_values(name).find_map(|hv| match hv {
+        mail_parser::HeaderValue::Text(t) => Some(t.to_string()),
+        mail_parser::HeaderValue::Address(addr) => {
+            // List-Unsubscribe may be parsed as an address list.
+            let urls: Vec<String> = addr
+                .iter()
+                .filter_map(|a| a.address.as_deref().map(|s| s.to_string()))
+                .collect();
+            if urls.is_empty() {
+                None
+            } else {
+                Some(urls.join(", "))
             }
-            _ => None,
+        }
+        _ => None,
+    })
+}
+
+/// Extract Cc addresses. Milestone 1's Kind classifier reads this to
+/// sub-route GitHub notifications by the reason encoded in the cc address.
+fn extract_cc(msg: &mail_parser::Message<'_>) -> Vec<String> {
+    msg.cc()
+        .map(|addr| {
+            addr.iter()
+                .filter_map(|a| a.address.as_deref().map(|s| s.to_string()))
+                .collect()
         })
+        .unwrap_or_default()
 }
 
 #[async_trait]
@@ -690,8 +1013,13 @@ impl EmailProvider for ImapProvider {
 
         debug!(uid_set = %uid_set, count = fetch_uids.len(), "Fetching IMAP messages");
 
+        // BODY.PEEK[] (not RFC822) -- same full-message bytes (both populate
+        // Fetch::body() identically; see async-imap's BodySection{section:
+        // None} match), but PEEK suppresses the implicit \Seen the server
+        // would otherwise set on every message this ever looks at (RFC 3501
+        // §6.4.5) -- plain RFC822 does not have a PEEK form.
         let fetches = session
-            .uid_fetch(&uid_set, "(FLAGS RFC822)")
+            .uid_fetch(&uid_set, "(FLAGS BODY.PEEK[])")
             .await
             .map_err(|e| ProviderError::RequestFailed(format!("UID FETCH failed: {e}")))?;
 
@@ -724,8 +1052,10 @@ impl EmailProvider for ImapProvider {
 
         let (mut session, _) = self.connect_and_select().await?;
 
+        // See list_messages above: BODY.PEEK[] instead of RFC822, same
+        // bytes, no implicit \Seen.
         let fetches = session
-            .uid_fetch(id, "(FLAGS RFC822)")
+            .uid_fetch(id, "(FLAGS BODY.PEEK[])")
             .await
             .map_err(|e| ProviderError::RequestFailed(format!("UID FETCH failed: {e}")))?;
 
@@ -743,40 +1073,12 @@ impl EmailProvider for ImapProvider {
         Ok(msg)
     }
 
-    /// Archive a message by copying it to the archive folder and expunging.
+    /// Archive a message by moving it to the archive folder.
     async fn archive_message(&self, _access_token: &str, id: &str) -> Result<(), ProviderError> {
         self.validate_config()?;
 
         let (mut session, _) = self.connect_and_select().await?;
-
-        // Copy to archive folder.
-        session
-            .uid_copy(id, &self.config.archive_folder)
-            .await
-            .map_err(|e| {
-                ProviderError::RequestFailed(format!(
-                    "UID COPY to '{}' failed: {e}",
-                    self.config.archive_folder
-                ))
-            })?;
-
-        // Mark as deleted in current mailbox.
-        session
-            .uid_store(id, "+FLAGS (\\Deleted)")
-            .await
-            .map_err(|e| ProviderError::RequestFailed(format!("STORE \\Deleted failed: {e}")))?
-            .try_collect::<Vec<async_imap::types::Fetch>>()
-            .await
-            .map_err(|e| ProviderError::RequestFailed(format!("STORE stream failed: {e}")))?;
-
-        // Expunge to permanently remove from current mailbox.
-        session
-            .expunge()
-            .await
-            .map_err(|e| ProviderError::RequestFailed(format!("EXPUNGE failed: {e}")))?
-            .try_collect::<Vec<u32>>()
-            .await
-            .map_err(|e| ProviderError::RequestFailed(format!("EXPUNGE stream failed: {e}")))?;
+        Self::move_uid(&mut session, id, &self.config.archive_folder).await?;
 
         let _ = session.logout().await;
         Ok(())
@@ -879,32 +1181,13 @@ impl EmailProvider for ImapProvider {
 
         let mut session = self.connect().await?;
 
-        // SELECT the archive folder, copy back to INBOX, delete from archive.
+        // SELECT the archive folder, then move the message back to INBOX.
         session
             .select(&self.config.archive_folder)
             .await
             .map_err(|e| ProviderError::RequestFailed(format!("SELECT Archive failed: {e}")))?;
 
-        session
-            .uid_copy(id, "INBOX")
-            .await
-            .map_err(|e| ProviderError::RequestFailed(format!("UID COPY to INBOX failed: {e}")))?;
-
-        session
-            .uid_store(id, "+FLAGS (\\Deleted)")
-            .await
-            .map_err(|e| ProviderError::RequestFailed(format!("STORE \\Deleted failed: {e}")))?
-            .try_collect::<Vec<async_imap::types::Fetch>>()
-            .await
-            .map_err(|e| ProviderError::RequestFailed(format!("STORE stream failed: {e}")))?;
-
-        session
-            .expunge()
-            .await
-            .map_err(|e| ProviderError::RequestFailed(format!("EXPUNGE failed: {e}")))?
-            .try_collect::<Vec<u32>>()
-            .await
-            .map_err(|e| ProviderError::RequestFailed(format!("EXPUNGE stream failed: {e}")))?;
+        Self::move_uid(&mut session, id, "INBOX").await?;
 
         let _ = session.logout().await;
         Ok(())
@@ -971,33 +1254,7 @@ impl EmailProvider for ImapProvider {
         match kind {
             MoveKind::Folder => {
                 let (mut session, _) = self.connect_and_select().await?;
-
-                session.uid_copy(message_id, target_id).await.map_err(|e| {
-                    ProviderError::RequestFailed(format!("UID COPY to '{target_id}' failed: {e}"))
-                })?;
-
-                session
-                    .uid_store(message_id, "+FLAGS (\\Deleted)")
-                    .await
-                    .map_err(|e| {
-                        ProviderError::RequestFailed(format!("STORE \\Deleted failed: {e}"))
-                    })?
-                    .try_collect::<Vec<async_imap::types::Fetch>>()
-                    .await
-                    .map_err(|e| {
-                        ProviderError::RequestFailed(format!("STORE stream failed: {e}"))
-                    })?;
-
-                session
-                    .expunge()
-                    .await
-                    .map_err(|e| ProviderError::RequestFailed(format!("EXPUNGE failed: {e}")))?
-                    .try_collect::<Vec<u32>>()
-                    .await
-                    .map_err(|e| {
-                        ProviderError::RequestFailed(format!("EXPUNGE stream failed: {e}"))
-                    })?;
-
+                Self::move_uid(&mut session, message_id, target_id).await?;
                 let _ = session.logout().await;
             }
             MoveKind::Label => {

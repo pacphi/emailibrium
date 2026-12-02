@@ -320,6 +320,10 @@ pub enum ArchiveStrategy {
     OlderThan30d,
     OlderThan90d,
     OlderThan1y,
+    /// The mail-agent plan's oldest era (docs/plan/mail-agent-2026-10.md
+    /// section 8): Kind-only archive, no topic judgment — lowest risk,
+    /// first era applied. 1825 days.
+    OlderThan5y,
     Custom,
 }
 
@@ -524,6 +528,10 @@ pub struct PlannedOperationPredicate {
     pub account_id: String,
     pub predicate_kind: PredicateKind,
     pub predicate_id: String,
+    /// Rule constraints approved at plan-build time. Legacy rule predicates
+    /// without this binding must be rebuilt before they can expand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint_fingerprint: Option<String>,
     pub action: PlanAction,
     pub target: Option<FolderOrLabel>,
     pub source: PlanSource,
