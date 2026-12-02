@@ -32,7 +32,7 @@ overrides:
   "lodash@>=4.0.0 <=4.17.23": "4.18.1"
   # tar <= 7.5.20: gzip-bomb decompression DoS (GHSA-r292-9mhp-454m), supersedes
   # the prior 7.5.16 pin which itself patched GHSA-vmf3-w455-68vh
-  "tar@<7.5.21": "7.5.21"
+  "tar@<7.5.21": "8.0.2"
   # @babel/core <= 7.29.0: arbitrary file read via sourceMappingURL comment (GHSA-4x5r-pxfx-6jf8)
   "@babel/core@<7.29.6": "7.29.7"
   # esbuild < 0.28.1: dev-server arbitrary file read + missing binary integrity check / RCE (GHSA-g7r4-m6w7-qqqr, GHSA-gv7w-rqvm-qjhr)
