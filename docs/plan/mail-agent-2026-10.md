@@ -651,6 +651,7 @@ Addendum (27 Oct): local generative models are served by Ollama today and by LM 
 | Prune gate: every era of an account's §8 reset, including the last two years, is applied (not just planned) before any prune runs on that account (Chris, 2 Dec 2026; ADR-040 §4) | the whole account is organized before anything leaves the server |
 | Mail older than five years is archived without Topic; the knowledge layer may derive Topic later in its own index, never written back into the archive files (Chris, 2 Dec 2026; ADR-040 §4) | archive files stay write-once, so their hashes and the second-copy checks stay valid; the oldest era's reset stays cheap |
 | ADR-040 accepted (Chris, 2 Dec 2026) | every open decision in it is made |
+| IMAP undo of an archive finds the message by its `Message-ID` header, saved with the destination folder at archive time; exactly one exact match moves back, none or several are skipped and listed (Chris, 3 Dec 2026; ADR-018 §8; built on the M6 branch) | a UID changes when a message moves, so the saved UID could name the wrong message; this unblocks the >5-year era apply/undo proof on IMAP and ADR-040's prune undo |
 
 With ADR-040 accepted, the rest of its design (mboxrd yearly archives in monthly encrypted segments, the knowledge and insight layer formats, milestones A0–A4) is the agreed plan; details the ADR marks *proposed* are settled in their milestone.
 
