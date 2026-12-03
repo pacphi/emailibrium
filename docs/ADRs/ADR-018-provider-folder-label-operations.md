@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-03-25
+- **Updated**: 2026-12-02 — On Gmail over IMAP, labels are now written as real Gmail labels (`X-GM-LABELS`), not IMAP keywords. A live run on fastnsilver showed that a keyword written on Gmail is not a Gmail label. See section 8.
 - **Updated**: 2026-10-29 — IMAP is now built: single-message moves that never erase other mail, and a label strategy per IMAP provider (mail-agent milestone 6). See section 8.
 - **Extends**: DDD-005 (Account Management Domain)
 
@@ -109,10 +110,13 @@ The frontend does not need to know which provider the account uses. The `kind` f
 
 | Profile | Apply a label | Remove a label | Kind/Topic | State |
 | --- | --- | --- | --- | --- |
+| `Generic` on Gmail (server offers `X-GM-EXT-1`) | `STORE +X-GM-LABELS` (a real Gmail label) | `STORE -X-GM-LABELS` | Gmail label | Gmail label |
 | `Generic`, mailbox keeps keywords | `STORE +FLAGS` keyword | `STORE -FLAGS` | keyword | keyword |
 | `Generic`, mailbox refuses keywords | move into a folder named after the label | refused for Kind/Topic (undo is a move back) | folder | not written (ledger only) |
 | `ProtonBridge` | `COPY` into `Labels/<label>` (message stays where it is) | delete that copy (`UID EXPUNGE`) | `Labels/` copy | `Labels/` copy |
 | `OutlookImap` | move into a folder named after the label | refused for Kind/Topic (undo is a move back) | folder | not written (ledger only) |
+
+**Gmail.** A `Generic` account is treated as Gmail when the logged-in server offers `X-GM-EXT-1`, checked on every label write. On Gmail an IMAP keyword is stored but is not a label: it is missing from the message's `X-GM-LABELS` and does not show in Gmail (live check on fastnsilver, 2 Dec 2026). So both label writes — `label_message`/`remove_labels` and `move_message` with `MoveKind::Label`, which the plan engine's apply uses — send `UID STORE ±X-GM-LABELS` instead, following [Google's IMAP extensions page](https://developers.google.com/workspace/gmail/imap/imap-extensions). `PERMANENTFLAGS` doesn't apply to Gmail labels, so Gmail never takes the folder route. If `CAPABILITY` can't be read, the write is refused instead of falling back to keywords. Labels pass the same `atom` check as keywords; it rejects `\`, so a label write can never name a Gmail system label such as `\Inbox` or `\Trash`.
 
 A `Generic` mailbox keeps keywords when its `PERMANENTFLAGS` contains `\*`, names the keyword, or is not sent at all (RFC 3501 section 7.1). Every keyword is checked against the RFC 3501 `atom` rule before any `STORE` is sent, so label text can't split into two keywords or inject command text; a label that fails the check is rejected and nothing is written.
 
@@ -132,7 +136,7 @@ A provider-adapter conformance suite (`backend/tests/provider_conformance.rs`) a
 - Folder semantics are not perfectly represented: Gmail's "move to folder" is internally a label add/remove, which means a Gmail message could appear in multiple "folders" if manipulated outside Emailibrium
 - POP3 is not built; its trait default methods return `NotSupported`
 - A Kind/Topic label that became a folder (Outlook, or a mailbox that refuses keywords) has no undo path in production code yet: `remove_labels` refuses it and `move_message` only moves out of the account's configured mailbox, so moving the message back out of the label folder needs a provider built for that folder
-- Gmail over IMAP uses the `Generic` profile (keywords), not Gmail labels via `X-GM-LABELS`
+- Gmail over IMAP uses the `Generic` profile, but writes Gmail labels via `X-GM-LABELS` (2 Dec 2026). Label names are limited to the IMAP `atom` characters, so a Topic with a space or a non-ASCII letter is refused on Gmail as on keyword servers. Kind/Topic/State keywords written on a Gmail account before this change stay as hidden keywords; nothing removes them
 - On a server with neither `MOVE` nor `UIDPLUS`, a message another client flags as `\Deleted` in the instant between the last check and the plain `EXPUNGE` is lost
 - Best-effort sync means local state can temporarily diverge from provider state if retries fail repeatedly
 

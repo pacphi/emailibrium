@@ -24,9 +24,12 @@
 //! non-destructive copy) and Outlook (no custom keywords; Kind/Topic
 //! redirected to a real folder) adapter paths can be exercised end to end
 //! against a real wire protocol, not just unit-tested in isolation.
-//! Gmail's `X-GM-EXT-1`/`X-GM-LABELS` extension is still out of scope —
-//! Gmail IMAP accounts use `email::gmail` (the REST/OAuth provider), not
-//! `ImapProvider`'s generic path this fixture serves.
+//! A server spawned with the `X-GM-EXT-1` capability also models Gmail
+//! labels (`X-GM-LABELS`): `UID STORE ±X-GM-LABELS (...)` and
+//! `UID FETCH ... (X-GM-LABELS)`, stored apart from keywords, as on Gmail,
+//! where an IMAP keyword is not a label. Without that capability both are
+//! answered `BAD`, and any `STORE` item other than `FLAGS`/`X-GM-LABELS` is
+//! always `BAD`, so a client can't write to an item this fixture ignores.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -50,6 +53,10 @@ pub struct FixtureMessage {
     /// Custom IMAP keywords set by `UID STORE +FLAGS (<keyword> ...)` and
     /// cleared by `-FLAGS`; carried over by COPY/MOVE as a real server does.
     keywords: BTreeSet<String>,
+    /// Gmail labels set by `UID STORE +X-GM-LABELS (...)` and cleared by
+    /// `-X-GM-LABELS` (only on an `X-GM-EXT-1` server); separate from
+    /// `keywords`, as on Gmail.
+    gmail_labels: BTreeSet<String>,
 }
 
 impl FixtureMessage {
@@ -73,6 +80,7 @@ impl FixtureMessage {
             raw,
             deleted: false,
             keywords: BTreeSet::new(),
+            gmail_labels: BTreeSet::new(),
         }
     }
 
@@ -286,6 +294,19 @@ impl FakeImapServer {
             .unwrap_or_default()
     }
 
+    /// Gmail labels (`X-GM-LABELS`) on one message, sorted. Always empty on
+    /// a server without `X-GM-EXT-1`.
+    #[allow(dead_code)] // see with_header's comment: per-binary usage varies
+    pub fn gmail_labels(&self, mailbox: &str, uid: u32) -> Vec<String> {
+        self.mailboxes
+            .lock()
+            .expect("mailboxes mutex poisoned")
+            .get(mailbox)
+            .and_then(|mb| mb.messages.iter().find(|m| m.uid == uid))
+            .map(|m| m.gmail_labels.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Whether the fake server's persisted state currently has `\Seen` set
     /// for this UID — the real-side-effect assertion for the `\Seen`
     /// side-effect fix: a `PEEK` fetch must leave this `false`.
@@ -341,6 +362,7 @@ async fn serve_connection(
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
+    let gmail = capabilities.split_whitespace().any(|c| c == "X-GM-EXT-1");
 
     writer.write_all(b"* OK Fake IMAP ready\r\n").await?;
 
@@ -463,6 +485,7 @@ async fn serve_connection(
                                 raw: String::from_utf8_lossy(&literal).into_owned(),
                                 deleted: false,
                                 keywords: BTreeSet::new(),
+                                gmail_labels: BTreeSet::new(),
                             });
                             format!("{tag} OK [APPENDUID 1 {uid}] APPEND completed\r\n")
                         }
@@ -550,6 +573,7 @@ async fn serve_connection(
                             &current_mailbox,
                             mailboxes,
                             seen,
+                            gmail,
                             &mut writer,
                         )
                         .await?;
@@ -559,8 +583,15 @@ async fn serve_connection(
                             .await?;
                     }
                     "STORE" => {
-                        handle_uid_store(&tag, subrest, &current_mailbox, mailboxes, &mut writer)
-                            .await?;
+                        handle_uid_store(
+                            &tag,
+                            subrest,
+                            &current_mailbox,
+                            mailboxes,
+                            gmail,
+                            &mut writer,
+                        )
+                        .await?;
                     }
                     "MOVE" => {
                         handle_uid_move(&tag, subrest, &current_mailbox, mailboxes, &mut writer)
@@ -670,6 +701,7 @@ async fn handle_uid_fetch(
     current_mailbox: &Option<String>,
     mailboxes: &Mailboxes,
     seen: &Arc<Mutex<HashSet<u32>>>,
+    gmail: bool,
     writer: &mut (impl AsyncWriteExt + Unpin),
 ) -> std::io::Result<()> {
     // subrest is "<uid-set> (<data items>)", e.g.
@@ -683,6 +715,19 @@ async fn handle_uid_fetch(
         .trim_start_matches('(')
         .trim_end_matches(')');
     let items_upper = items_spec.to_ascii_uppercase();
+
+    if items_upper.contains("X-GM-LABELS") {
+        return fetch_gmail_labels(
+            tag,
+            uidset,
+            &items_upper,
+            current_mailbox,
+            mailboxes,
+            gmail,
+            writer,
+        )
+        .await;
+    }
 
     let wants_header_only = items_upper.contains("BODY.PEEK[HEADER")
         || items_upper.contains("BODY[HEADER")
@@ -763,6 +808,94 @@ async fn handle_uid_fetch(
     Ok(())
 }
 
+/// `UID FETCH <uid-set> (X-GM-LABELS)` on an `X-GM-EXT-1` server: one
+/// labels-only untagged `FETCH` per message, never touching `\Seen`. Any
+/// other server, or a mix with body items, is answered `BAD`.
+async fn fetch_gmail_labels(
+    tag: &str,
+    uidset: &str,
+    items_upper: &str,
+    current_mailbox: &Option<String>,
+    mailboxes: &Mailboxes,
+    gmail: bool,
+    writer: &mut (impl AsyncWriteExt + Unpin),
+) -> std::io::Result<()> {
+    if !gmail || items_upper.contains("BODY") || items_upper.contains("RFC822") {
+        writer
+            .write_all(format!("{tag} BAD X-GM-LABELS not supported here\r\n").as_bytes())
+            .await?;
+        return Ok(());
+    }
+    let wanted: HashSet<u32> = uidset.split(',').filter_map(|s| s.parse().ok()).collect();
+    let lines: Vec<String> = {
+        let guard = mailboxes.lock().expect("mailboxes mutex poisoned");
+        current_mailbox
+            .as_ref()
+            .and_then(|n| guard.get(n))
+            .map(|mb| {
+                mb.messages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| wanted.contains(&m.uid))
+                    .map(|(idx, m)| {
+                        let labels = m
+                            .gmail_labels
+                            .iter()
+                            .map(|l| format!("\"{l}\""))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        format!(
+                            "* {} FETCH (UID {} X-GM-LABELS ({labels}))\r\n",
+                            idx + 1,
+                            m.uid
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for line in lines {
+        writer.write_all(line.as_bytes()).await?;
+    }
+    writer
+        .write_all(format!("{tag} OK UID FETCH completed\r\n").as_bytes())
+        .await?;
+    Ok(())
+}
+
+/// The items of a parenthesized `STORE` list: bare atoms or quoted strings
+/// (no escapes — the client only sends validated atoms, quoted or not).
+fn store_list_items(rest: &str) -> Vec<String> {
+    let Some(list) = rest
+        .split_once('(')
+        .and_then(|(_, list)| list.rsplit_once(')'))
+        .map(|(list, _)| list)
+    else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    let mut chars = list.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+        } else if c == '"' {
+            chars.next();
+            items.push(chars.by_ref().take_while(|&c| c != '"').collect());
+        } else {
+            let mut item = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                item.push(c);
+                chars.next();
+            }
+            items.push(item);
+        }
+    }
+    items
+}
+
 /// `UID COPY <uid> <mailbox>` — the mechanism behind Proton's non-destructive
 /// label-as-mailbox apply and Outlook's folder redirect. The target mailbox
 /// must already exist (real servers reject `COPY` to a nonexistent mailbox
@@ -799,6 +932,7 @@ async fn handle_uid_copy(
                         raw: found.raw,
                         deleted: false,
                         keywords: found.keywords,
+                        gmail_labels: found.gmail_labels,
                     });
                     format!("{tag} OK [COPYUID 1 {uid} {new_uid}] COPY completed\r\n")
                 }
@@ -820,11 +954,49 @@ async fn handle_uid_store(
     subrest: &str,
     current_mailbox: &Option<String>,
     mailboxes: &Mailboxes,
+    gmail: bool,
     writer: &mut (impl AsyncWriteExt + Unpin),
 ) -> std::io::Result<()> {
     let mut parts = subrest.splitn(2, ' ');
     let uid: u32 = parts.next().unwrap_or("").parse().unwrap_or(0);
     let rest = parts.next().unwrap_or("");
+    let item = rest
+        .trim_start_matches(['+', '-'])
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+
+    if item == "X-GM-LABELS" && gmail {
+        let labels = store_list_items(rest);
+        if let Some(name) = current_mailbox {
+            let mut guard = mailboxes.lock().expect("mailboxes mutex poisoned");
+            if let Some(m) = guard
+                .get_mut(name)
+                .and_then(|mb| mb.messages.iter_mut().find(|m| m.uid == uid))
+            {
+                for l in labels {
+                    if rest.starts_with('+') {
+                        m.gmail_labels.insert(l);
+                    } else if rest.starts_with('-') {
+                        m.gmail_labels.remove(&l);
+                    } else {
+                        m.gmail_labels.insert(l);
+                    }
+                }
+            }
+        }
+        writer
+            .write_all(format!("{tag} OK UID STORE completed\r\n").as_bytes())
+            .await?;
+        return Ok(());
+    }
+    if item != "FLAGS" && item != "FLAGS.SILENT" {
+        writer
+            .write_all(format!("{tag} BAD unsupported STORE item {item}\r\n").as_bytes())
+            .await?;
+        return Ok(());
+    }
     let upper = rest.to_ascii_uppercase();
     let sets_deleted = upper.starts_with('+') && upper.contains("\\DELETED");
     let clears_deleted = upper.starts_with('-') && upper.contains("\\DELETED");
@@ -904,6 +1076,7 @@ async fn handle_uid_move(
                             raw: found.raw,
                             deleted: false,
                             keywords: found.keywords,
+                            gmail_labels: found.gmail_labels,
                         });
                         format!("{tag} OK [COPYUID 1 {uid} {new_uid}] MOVE completed\r\n")
                     }

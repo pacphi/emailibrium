@@ -60,11 +60,11 @@ What the test does:
 
 1. Creates `Emailibrium-Conformance-<id>` and `Emailibrium-Conformance-Archive-<id>`, and stops if the first one isn't empty.
 2. Appends one synthetic message there, with subject `emailibrium conformance test (safe to delete)`.
-3. Applies `Kind/EmailibriumTest<id>` and `State/EmailibriumTest<id>`, undoes them, and checks the folders match their starting state.
+3. Applies `Kind/EmailibriumTest<id>` and `State/EmailibriumTest<id>`, undoes them, and checks the folders match their starting state. On Gmail these are real Gmail labels, so they briefly appear in Gmail's label list.
 4. Archives the message into the scratch archive folder, moves it back, and checks again.
 5. Fails if the message ever appears in INBOX.
-6. Deletes exactly the folders it created. On Gmail it first copies the message to Trash, because deleting a Gmail label folder leaves the message in All Mail.
+6. Deletes exactly the folders it created, including the two test labels on Gmail. On Gmail it first copies the message to Trash, because deleting a Gmail label folder leaves the message in All Mail.
 
-The output names the move strategy and label path the server used, and lists any folder it could not delete. If the server created an empty parent folder (for example `Kind`), the output says so and leaves it in place.
+The output names the move strategy and label path the server used, and lists any folder it could not delete. On Gmail the label path is `gmail labels`, and the run also prints `gmail label check: label IS a Gmail label`. It reads the test message's Gmail labels after labeling and fails if the Kind label is missing. It also compares Gmail labels before and after each undo. If the server created an empty parent folder (for example `Kind`), the output says so and leaves it in place.
 
 On Gmail, one copy of the synthetic message stays in Trash until Gmail empties it.

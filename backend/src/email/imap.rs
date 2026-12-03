@@ -968,49 +968,96 @@ impl ImapProvider {
             })
     }
 
-    /// `Generic` profile: IMAP keywords when the mailbox accepts them,
-    /// otherwise the folder strategy `OutlookImap` uses (`label_via_folders` /
-    /// `unlabel_via_folders`). Every label is validated before any `STORE`,
-    /// so a bad label never leaves the others half-applied.
+    /// Whether the logged-in server is Gmail (`X-GM-EXT-1`), where a label
+    /// is an `X-GM-LABELS` entry, not an IMAP keyword: a keyword written on
+    /// Gmail is stored but never shows as a label (live check, 2 Dec 2026).
+    /// Fails closed — if `CAPABILITY` can't be read the write is refused,
+    /// never silently downgraded to keywords.
+    async fn is_gmail(session: &mut ImapSession) -> Result<bool, ProviderError> {
+        session
+            .capabilities()
+            .await
+            .map(|caps| caps.has_str("X-GM-EXT-1"))
+            .map_err(|e| ProviderError::RequestFailed(format!("CAPABILITY failed: {e}")))
+    }
+
+    /// The `UID STORE` data item that adds (`add`) or removes labels on one
+    /// message: `±X-GM-LABELS ("…" …)` on Gmail, `±FLAGS (…)` (keywords)
+    /// elsewhere. Callers validate every label with `validate_keyword`
+    /// first: an atom has no `"`, `\`, space or CR/LF, so quoting it is
+    /// safe, and a `\`-prefixed Gmail system label (`\Inbox`, `\Trash`) can
+    /// never be named.
+    fn label_store_item(labels: &[String], add: bool, gmail: bool) -> String {
+        let sign = if add { '+' } else { '-' };
+        if gmail {
+            let quoted: Vec<String> = labels.iter().map(|l| format!("\"{l}\"")).collect();
+            format!("{sign}X-GM-LABELS ({})", quoted.join(" "))
+        } else {
+            format!("{sign}FLAGS ({})", labels.join(" "))
+        }
+    }
+
+    /// Validate every label, then write them to message `uid` in the
+    /// selected mailbox (see `label_store_item`). Nothing is written unless
+    /// every label is valid, so a bad label never leaves the others
+    /// half-applied.
+    async fn store_labels(
+        session: &mut ImapSession,
+        uid: &str,
+        labels: &[String],
+        add: bool,
+        gmail: bool,
+    ) -> Result<(), ProviderError> {
+        for label in labels {
+            Self::validate_keyword(label)?;
+        }
+        session
+            .uid_store(uid, Self::label_store_item(labels, add, gmail))
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("STORE failed: {e}")))?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("STORE stream failed: {e}")))?;
+        Ok(())
+    }
+
+    /// `Generic` profile: real Gmail labels on Gmail; elsewhere IMAP
+    /// keywords when the mailbox accepts them, otherwise the folder strategy
+    /// `OutlookImap` uses (`label_via_folders` / `unlabel_via_folders`).
+    /// Gmail never takes the folder route: its labels aren't keywords, so
+    /// `PERMANENTFLAGS` doesn't apply.
     async fn generic_labels(
         &self,
         id: &str,
         labels: &[String],
-        op: &str,
+        add: bool,
     ) -> Result<(), ProviderError> {
         let mut session = self.connect().await?;
+        let gmail = match Self::is_gmail(&mut session).await {
+            Ok(gmail) => gmail,
+            Err(e) => {
+                let _ = session.logout().await;
+                return Err(e);
+            }
+        };
         let mailbox = session
             .select(&self.config.mailbox)
             .await
             .map_err(|e| ProviderError::RequestFailed(format!("SELECT failed: {e}")))?;
 
-        if !Self::keywords_accepted(&mailbox.permanent_flags, labels) {
+        if !gmail && !Self::keywords_accepted(&mailbox.permanent_flags, labels) {
             let _ = session.logout().await;
             debug!("server does not accept custom keywords; routing labels through folders");
-            return if op == "+FLAGS" {
+            return if add {
                 self.label_via_folders(id, labels).await
             } else {
                 Self::unlabel_via_folders(labels)
             };
         }
 
-        for label in labels {
-            if let Err(e) = Self::validate_keyword(label) {
-                let _ = session.logout().await;
-                return Err(e);
-            }
-        }
-
-        session
-            .uid_store(id, format!("{op} ({})", labels.join(" ")))
-            .await
-            .map_err(|e| ProviderError::RequestFailed(format!("STORE failed: {e}")))?
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(|e| ProviderError::RequestFailed(format!("STORE stream failed: {e}")))?;
-
+        let result = Self::store_labels(&mut session, id, labels, add, gmail).await;
         let _ = session.logout().await;
-        Ok(())
+        result
     }
 
     /// Labels on a server without custom keywords (Outlook, or any server
@@ -1562,8 +1609,9 @@ impl EmailProvider for ImapProvider {
     }
 
     /// Apply labels to a message. `Generic` (Gmail/Workspace/iCloud/Fastmail/
-    /// Yahoo app-password) writes IMAP keywords when the mailbox accepts them
-    /// and falls back to folders when it doesn't (`generic_labels`).
+    /// Yahoo app-password) writes real Gmail labels (`X-GM-LABELS`) on
+    /// Gmail; elsewhere IMAP keywords when the mailbox accepts them, falling
+    /// back to folders when it doesn't (`generic_labels`).
     /// `ProtonBridge` and `OutlookImap` route per-label through the
     /// provider-specific strategy described on `ProviderProfile`.
     async fn label_message(
@@ -1574,7 +1622,7 @@ impl EmailProvider for ImapProvider {
     ) -> Result<(), ProviderError> {
         self.validate_config()?;
         match self.config.profile {
-            ProviderProfile::Generic => self.generic_labels(id, labels, "+FLAGS").await,
+            ProviderProfile::Generic => self.generic_labels(id, labels, true).await,
             ProviderProfile::ProtonBridge => {
                 for label in labels {
                     self.proton_add_label(id, label).await?;
@@ -1597,7 +1645,7 @@ impl EmailProvider for ImapProvider {
     ) -> Result<(), ProviderError> {
         self.validate_config()?;
         match self.config.profile {
-            ProviderProfile::Generic => self.generic_labels(id, labels, "-FLAGS").await,
+            ProviderProfile::Generic => self.generic_labels(id, labels, false).await,
             ProviderProfile::ProtonBridge => {
                 for label in labels {
                     self.proton_remove_label(id, label).await?;
@@ -1749,7 +1797,8 @@ impl EmailProvider for ImapProvider {
         Ok(result)
     }
 
-    /// Move a message to a target folder or add a keyword label.
+    /// Move a message to a target folder, or add a label (a Gmail label on
+    /// Gmail, an IMAP keyword elsewhere).
     async fn move_message(
         &self,
         _access_token: &str,
@@ -1766,8 +1815,19 @@ impl EmailProvider for ImapProvider {
                 let _ = session.logout().await;
             }
             MoveKind::Label => {
+                // Same write as `label_message`: a Gmail label on Gmail, a
+                // keyword elsewhere. Validated before connecting.
                 Self::validate_keyword(target_id)?;
-                self.store_flags(message_id, "+FLAGS", target_id).await?;
+                let label = [target_id.to_string()];
+                let (mut session, _) = self.connect_and_select().await?;
+                let result = match Self::is_gmail(&mut session).await {
+                    Ok(gmail) => {
+                        Self::store_labels(&mut session, message_id, &label, true, gmail).await
+                    }
+                    Err(e) => Err(e),
+                };
+                let _ = session.logout().await;
+                result?;
             }
         }
 
@@ -1927,6 +1987,36 @@ mod tests {
             ProviderProfile::from_stored_str("something-unexpected"),
             ProviderProfile::Generic
         );
+    }
+
+    #[test]
+    fn label_store_item_uses_x_gm_labels_on_gmail_and_flags_elsewhere() {
+        let labels = vec!["Kind/Receipts".to_string(), "State/New".to_string()];
+        assert_eq!(
+            ImapProvider::label_store_item(&labels, true, true),
+            "+X-GM-LABELS (\"Kind/Receipts\" \"State/New\")"
+        );
+        assert_eq!(
+            ImapProvider::label_store_item(&labels, false, true),
+            "-X-GM-LABELS (\"Kind/Receipts\" \"State/New\")"
+        );
+        assert_eq!(
+            ImapProvider::label_store_item(&labels, true, false),
+            "+FLAGS (Kind/Receipts State/New)"
+        );
+        assert_eq!(
+            ImapProvider::label_store_item(&labels, false, false),
+            "-FLAGS (Kind/Receipts State/New)"
+        );
+    }
+
+    #[test]
+    fn validate_keyword_refuses_gmail_system_labels() {
+        // `\`-prefixed names are Gmail system labels (\Inbox, \Trash): the
+        // label path must never be able to name one.
+        for system in ["\\Inbox", "\\Trash", "\\Important", "\\Starred"] {
+            assert!(ImapProvider::validate_keyword(system).is_err(), "{system}");
+        }
     }
 
     #[test]
