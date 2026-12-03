@@ -16,7 +16,7 @@ Three live accounts were profiled on 26 Oct 2026 (section 2). Together they hold
 2. **Secrets never enter the model.** The MCP server collects credentials through a one-shot localhost form and stores them in the OS keychain; the model only ever sees "connected". URL-mode elicitation is used where the client supports it (Claude Code CLI today).
 3. **Three label namespaces, five Kinds.** `Kind/` (People, Subscriptions, Notifications, Receipts, Other), `Topic/` (8–12 per account, earned by volume), `State/` (user-set only). Sender key = local-part + domain, never domain alone.
 4. **Role declared, archetype detected, playbook proposed, user confirms.** One tap for role, a header snapshot, one of four playbooks, 2–4 options to choose from. The agent never invents per-mailbox logic.
-5. **Plan → approve → apply → undo, oldest era first, never delete.** Every write is a hashed plan the user confirms; every apply is journaled and reversible; deletion exists only as a per-rule opt-in, never as a sweep.
+5. **Plan → approve → apply → undo, oldest era first, never delete.** Every write is a hashed plan the user confirms; every apply is journaled and reversible; deletion exists only as a per-rule opt-in, never as a sweep. *"Never delete" superseded 2 Dec 2026 (Chris): every account keeps only its last two years of mail; each account is reorganized first, then older mail is exported to yearly archives and removed from the server. How pruning works is proposed in ADR-040, not decided. See the 2 Dec entries in §11.*
 6. **Report first, act later, never send.** Every capability starts as a report or a suggestion; filing and archiving graduate to auto-apply per rule only after repeated approval; drafting, sending, replying and unsubscribing on the user's behalf are out of scope until explicitly revisited.
 
 **What success looks like (90 days)**
@@ -385,7 +385,7 @@ The reset clears stock once, oldest era first; the flow rules and the source-set
 | Last 2 years | full treatment: Kind, Topic, protected list, screener, open loops | where judgment matters |
 | Last 30 days | untouched until flow rules have run a week | avoids moving live threads |
 
-Each era is its own plan hash; large applies run across sessions with resume. Before every chunk, UIDs changed since snapshot are re-planned. Deletion is never part of a reset.
+Each era is its own plan hash; large applies run across sessions with resume. Before every chunk, UIDs changed since snapshot are re-planned. Deletion is never part of a reset. *Note 2 Dec 2026: this still stands. The reset never deletes. The two-year prune decided 2 Dec comes after the reorganization; its design is proposed in ADR-040.*
 
 **Flow (new mail)**
 
@@ -425,7 +425,7 @@ The morning brief orders items by what they cost if missed: open loops past thei
 | Morning, daily | `/mail brief` (also saved as a page) | attention brief: open loops past SLA, mentions and review requests, enrolled-program mail, protected alerts, new humans; counts filed per Kind/Topic | usually none; reply or star |
 | End of day or end of session | `/mail closeout` | every inbox item with a disposition; one approval empties the inbox | one tap; undo available |
 | Weekly, Monday | `/mail review`, all accounts merged and tagged | new senders (approve Kind/Topic or unsubscribe); unsubscribe candidates; open loops; strays that reached the inbox 3+ times; enrolled-program check; GitHub repos gone quiet; rules eligible to graduate to trusted; noise trend with the three biggest levers | each item yes/no, ≤ 10 min |
-| Monthly | `/mail health` + `/mail suggest` | promote/demote topics against the gate; sender drift; organization proposals with expected effect; retention proposals only on trusted Notifications rules with ephemeral senders (trash after 365 d, 30-day undo), never on the personal account; Receipts, People and security never; security (app password age, 0 sends, revoke link); trusted-rule audit | one judgment call; the rest opt-in |
+| Monthly | `/mail health` + `/mail suggest` | promote/demote topics against the gate; sender drift; organization proposals with expected effect; retention proposals only on trusted Notifications rules with ephemeral senders (trash after 365 d, 30-day undo), never on the personal account; Receipts, People and security never; security (app password age, 0 sends, revoke link); trusted-rule audit. *Note 2 Dec 2026: the "never on the personal account" part conflicts with the two-year decision for every account. Decided 2 Dec 2026: the two-year policy replaces per-rule retention, so `/mail suggest` no longer proposes trash windows (ADR-040 OD-10).* | one judgment call; the rest opt-in |
 | Quarterly | `/mail map` | identity map: which address each bulk sender has and whether that's the one you'd choose; consolidation recommendations | none; recommendations only |
 
 **Sample daily digest**
@@ -496,9 +496,9 @@ Seven milestones inside pacphi/emailibrium (Rust backend, MIT), each ending in s
 | 2 | Staff tools (read) | `tools/staff`: `get_snapshot`, `brief`, `doctor`, `review` (read), `identity_map`; body-free allowlist; `agent/` skill + commands | brief and review render from the ledger with no body access |
 | 3 | Staff tools (write) | authority config; `plan_apply` / `plan_undo` and `closeout_preview` / `closeout_apply` over the cleanup orchestrator; era strategies in the plan builder; close-out journal | fastnsilver > 5-year era: apply, undo, re-apply no-op; a close-out empties an inbox and undoes |
 | 4 | Rules + flow | authority levels, Apply once / Always, graduation and corrections; topic gates; reconcile mode for existing labels; Gmail filter export; settings checklist; screener | one week of filed inflow with protected senders in the inbox; first rule graduates |
-| 5 | Cadence | health report, noise trend, retention per rule, boomerang; multi-account Monday review; pages for brief/review | two weeks of use with ≤ 10-minute Mondays and inbox zero ≥ 90% of days |
+| 5 | Cadence | health report, noise trend, retention per rule (replaced by the two-year policy, ADR-040 OD-10, 2 Dec 2026), boomerang; multi-account Monday review; pages for brief/review | two weeks of use with ≤ 10-minute Mondays and inbox zero ≥ 90% of days |
 | 6 | Providers | Outlook device-code public client (beta, configurable ID); Proton Bridge preset; keyword labels for Fastmail/iCloud | adapter conformance suite passes on the fake and live |
-| 7 | Publish | release notes, docs, client onboarding guide, design system applied | a non-developer connects a mailbox from the README alone |
+| 7 | Publish | *(follows archive milestones A0–A2, ADR-040 OD-9)* release notes, docs, client onboarding guide, design system applied | a non-developer connects a mailbox from the README alone |
 
 **Repo layout**
 
@@ -513,6 +513,7 @@ emailibrium/
   agent/                        # NEW: SKILL.md, slash commands, judgment-batch prompts, authority config example
   docs/ADRs/ADR-038-chief-of-staff-authority-model.md   # NEW (was mislabeled ADR-033 in the first draft, then ADR-037; 033-036 are taken by the SeaORM/Postgres work, and ADR-037 was claimed by the real milestone-0.6 identity work, 27 Oct)
   docs/ADRs/ADR-039-header-kind-classifier-and-sender-key.md  # NEW (was mislabeled ADR-034, then ADR-038)
+  docs/ADRs/ADR-040-two-year-retention-yearly-archives-and-knowledge-layer.md  # NEW 2 Dec 2026, Accepted
 ```
 
 **Adopt vs build**
@@ -585,13 +586,14 @@ The largest risks are provider policy changes outside our control; the design ke
 - [x] Digest as email or command? Resolved 27 Oct: the agent never creates email; briefs and reviews are command output or a page.
 - [x] Open loops at close-out. Resolved 27 Oct: leave the inbox under `State/Review`; the brief is the to-do list; a loop past its SLA boomerangs into the inbox at the next morning brief.
 - [x] Trusted-rule graduation. Resolved 27 Oct: every suggestion offers Apply once / Always; Always graduates immediately; three consecutive clean Apply-once Mondays graduate automatically with a notice.
-- [x] Deletion. Resolved 27 Oct: never on the personal account; elsewhere opt-in per trusted Notifications rule, 365 days, 30-day undo; Receipts, People and security never.
+- [x] Deletion. Resolved 27 Oct: never on the personal account; elsewhere opt-in per trusted Notifications rule, 365 days, 30-day undo; Receipts, People and security never. **Superseded 2 Dec 2026 (Chris):** every account, the personal one included, keeps only its last two years; older mail is archived, then removed from the server (ADR-040).
 - [x] Name, license, home. Resolved 27 Oct: the chief of staff is built inside pacphi/emailibrium under its MIT license; design system deferred to milestone 7.
 - [x] Cross-over mail between accounts. Resolved 27 Oct: both Gmail accounts are Mixed by era; nudges only for active senders whose role-home differs, per sender, user-executed; dead-era mail archived in place with Kind only. First candidates: Snyk → professional; household institutions → personal, a good portion but not all.
 
 New, added during the verification pass (27 Oct, later same day):
 
 - [x] **Local-engine unlock gate vs. `/mail connect`.** Resolved 28 Oct (Chris): no manual login screen before onboarding, ever — emailibrium is installed and run on the user's own machine, not a hosted SaaS product, and the installed experience is install → guided onboarding of one or more accounts, with no separate credential step the person has to clear first. The `JWT_SECRET`-derived bearer/session-cookie requirement milestone 0.5 built stays exactly as it is (it's what stops a stray device on the network or a malicious webpage via DNS-rebinding from reaching the backend — that threat doesn't go away just because the product is local-first); what changes is that the credential handoff must be automatic and invisible to the end user, not a terminal-copy-a-secret-paste-it-in-a-form step. The `QUICKSTART.md` draft describing a manual "Unlock the local engine" step with `cat secrets/dev/jwt_secret` is dev-setup documentation, not the end-user product flow, and should stay scoped that way — it should not be read as describing how a packaged install behaves. For the real product: the installer/first-run process (however emailibrium ships — a desktop wrapper, a local launch script, or the backend handing the already-running browser tab a one-time local parameter on first open) establishes the session automatically before the onboarding page ever renders. An MCP client (`/mail connect`) is unaffected either way, since it already authenticates via the bearer path milestone 0.5 built, independent of the browser's cookie flow — there was never a second gate for it to clear.
+- [x] **Two-year retention design (added 2 Dec 2026).** ADR-040 (Accepted 2 Dec 2026) lists ten decisions, OD-1 to OD-10: cutoff and straddling threads, pruning pipeline, exemptions, archive key custody, second copy, attachment text, index placement, what archive MCP tools may return, milestone order relative to M7, and per-rule retention. All ten decided 2 Dec 2026, one at a time (see the 2 Dec log). The prune gate and Topic handling for mail older than five years were also decided 2 Dec (ADR-040 §4).
 - [ ] **`.autopilot/` disposition.** See the correction in §10's prune table — it is live, not inert. Confirm before any prune PR touches it.
 
 No other open questions remain as of 27 Oct 2026 (verification pass); items above added same day.
@@ -608,14 +610,14 @@ No other open questions remain as of 27 Oct 2026 (verification pass); items abov
 | Role is declared, not detected | the address-based guess was wrong for two of three accounts |
 | `Org/` axis retired; State is user-set only | overlap on the same messages; a classifier had auto-applied ReadLater |
 | Topics gated at ≥ 200 messages or ≥ 3 senders; 8–12 per account | the 25 observed topics collapse to that; the 45 hand-made vendor folders show per-sender does not scale |
-| Oldest era first; never delete; monthly retention is opt-in | lowest-risk proof of the ledger and undo |
+| Oldest era first; never delete; monthly retention is opt-in | lowest-risk proof of the ledger and undo. **"Never delete" superseded 2 Dec 2026** by the two-year retention decision (ADR-040); oldest era first still stands |
 | One rules table with global/account scope; one People graph | the same humans and vendors appear across accounts |
 | The agent never creates email (no sends, drafts, replies or digest emails) until explicitly revisited (27 Oct) | the user wants a chief of staff that reports and suggests, not a correspondent |
 | Every capability starts at report-only and graduates per rule; auto-apply only for filing and archiving (27 Oct) | authority is earned on evidence, and stays reversible |
 | The inbox is a queue emptied by an approved close-out each day or session; open loops live in the brief (27 Oct) | inbox zero as a daily state, not a one-time purge |
 | Open loops leave the inbox at close-out and boomerang back when past SLA (27 Oct) | the inbox has never worked as a task list (Whittaker & Sidner 1996; 81–89% unread across three accounts); time-based return is the pattern every product converged on |
 | Apply once / Always on every suggestion; Always graduates now, three clean Mondays graduate automatically (27 Oct) | count thresholds are met by one burst (5 messages in 5 minutes); weekly cycles test a rule against sender drift; Always is the Gmail-filter mental model |
-| No deletion on the personal account; elsewhere per trusted rule, 365 d, Notifications only (27 Oct) | storage and findability gains are negligible; one misfiled receipt trashed is an asymmetric loss |
+| No deletion on the personal account; elsewhere per trusted rule, 365 d, Notifications only (27 Oct) | storage and findability gains are negligible; one misfiled receipt trashed is an asymmetric loss. **Superseded 2 Dec 2026** by the two-year retention decision for every account; the receipt risk is handled by the verify-then-Trash pipeline and searchable archive (ADR-040 OD-2, OD-3, decided 2 Dec) |
 | Build inside pacphi/emailibrium (Rust, MIT) rather than a new TypeScript server (27 Oct) | emailibrium v0.2.0 already has IMAP onboarding, rules, plan/apply with undo and a read-only MCP server; the gap is the authority model, header Kinds and the reports |
 | Send and compose are never registered as MCP tools; write tools are gated by an authority config (27 Oct) | makes "never creates email" a property of the surface, not a prompt |
 | Name emailibrium, license MIT, design system deferred to milestone 7 (27 Oct) | matches the existing repo and brand; nothing depends on the design system before publishing |
@@ -629,6 +631,28 @@ Decided 27 Oct, later same day: milestones 0.5 (security baseline) and 0.6 (MCP 
 Decided 27 Oct, still later the same day: 0.5 turned out already shipped (22 Sep, independently of this plan) — corrected in place rather than rebuilt. 0.6 was re-verified against current code first (unlike 0.5's first pass) and found genuinely still needed; phase 0 (identity derivation, schema break, `pl-plan-id-only-authz`) was then built and verified on `develop`, recorded as ADR-037. Phases 1–2 (per-caller rate limiting, capability model) remain open, deferred until a write tool actually needs them.
 
 Addendum (27 Oct): local generative models are served by Ollama today and by LM Studio once scheduled; both are classified local by the privacy gate, so neither prompts for consent and neither sends anything off the machine. The judgment payload contract, schema-constrained output and provenance rules apply to both identically.
+
+**Decisions log (2 Dec 2026)**
+
+| Decision | Rationale |
+| --- | --- |
+| Keep only the last two years of mail in every account; older mail is exported to yearly archives and removed from the server (Chris, 2 Dec 2026). Supersedes §1 decision 5's "never delete", the 27 Oct "Deletion" answer, and the two 27 Oct log rows above on deletion and the personal account | Chris wants the archived years to feed a second brain that agents can query; design in ADR-040 (Accepted 2 Dec 2026) |
+| Each account is reorganized first (Kind/Topic/State through plan → approve → apply → undo), then exported and pruned (Chris, 2 Dec 2026) | labels travel into the archive, so history stays organized after it leaves the server |
+| The two-year cutoff is a rolling 24 months by `INTERNALDATE`, run monthly; a thread stays on the server whole while its newest message is inside the window (Chris, 2 Dec 2026; ADR-040 OD-1) | one clear monthly rule that never splits a conversation; long threads keeping a few old messages longer is harmless |
+| Before pruning: read back and hash every archived message, check sizes, re-fetch a 2% sample, then move to Trash with a journaled undo; the agent never expunges Trash (Chris, 2 Dec 2026; ADR-040 OD-2) | automatic proof before mail leaves the server, at about 5% of one day's Gmail download cap |
+| No Kind is exempt from the two-year prune; only starred messages and `State/Enrolled` threads stay on the server until unstarred or the enrollment ends (Chris, 2 Dec 2026; ADR-040 OD-3) | archived mail stays searchable, so exemptions would only weaken the two-year rule; the §7 protected list governs filing, not retention |
+| Archive key: a random data key per account, wrapped by an Argon2id key from the master password, plus a one-time offline recovery key; consent given for the `encryption.rs` change this needs (Chris, 2 Dec 2026; ADR-040 OD-4) | survives a new Mac or reset keychain, keeps copies on external or cloud storage encrypted; losing both password and recovery key loses the archive |
+| A verified second copy of the archive (external drive or cloud-synced folder) is required before the first prune, and re-checked by the monthly `doctor` (Chris, 2 Dec 2026; ADR-040 OD-5) | after pruning the archive is the only full copy of older mail; one disk failure must not lose it |
+| Archive attachment text: text, HTML, PDF text, Office files and `.ics` with pure-Rust parsers, plus local Tesseract OCR for images and scanned PDFs (Chris, 2 Dec 2026; ADR-040 OD-6) | scanned receipts and documents become searchable; costs about one extra week in A3 and a local system dependency, and OCR stays on this machine |
+| The archive's search index is a separate `archive.db` and a separate RuVector collection per account, next to the archive (Chris, 2 Dec 2026; ADR-040 OD-7) | a live-mail reset or re-index can never take history with it, and live search stays uncluttered |
+| Archive MCP tools return metadata, digest lines, ~300-character snippets and `Message-ID` pointers by default; full thread text only with `archive.mcp_full_text`, off by default; sensitive threads never returned (Chris, 2 Dec 2026; ADR-040 OD-8) | keeps the privacy guarantee that email content does not leave the machine by default, while agents can still query history |
+| Archive milestone order: A0–A2 (export and prune) right after M6 and the fastnsilver live proof, then M7 (Publish), then A3–A4 (knowledge and insights) (Chris, 2 Dec 2026; ADR-040 OD-9) | Publish ships with behavior that matches the two-year docs, without waiting about 3.5 weeks for the second brain |
+| The two-year policy replaces M5's per-rule retention: `/mail suggest` stops proposing per-rule trash windows, and archive milestone A2 owns all pruning (Chris, 2 Dec 2026; ADR-040 OD-10) | one path that moves mail to Trash, so undo and testing stay simple |
+| Prune gate: every era of an account's §8 reset, including the last two years, is applied (not just planned) before any prune runs on that account (Chris, 2 Dec 2026; ADR-040 §4) | the whole account is organized before anything leaves the server |
+| Mail older than five years is archived without Topic; the knowledge layer may derive Topic later in its own index, never written back into the archive files (Chris, 2 Dec 2026; ADR-040 §4) | archive files stay write-once, so their hashes and the second-copy checks stay valid; the oldest era's reset stays cheap |
+| ADR-040 accepted (Chris, 2 Dec 2026) | every open decision in it is made |
+
+With ADR-040 accepted, the rest of its design (mboxrd yearly archives in monthly encrypted segments, the knowledge and insight layer formats, milestones A0–A4) is the agreed plan; details the ADR marks *proposed* are settled in their milestone.
 
 ## 12. References
 
