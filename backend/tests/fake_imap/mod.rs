@@ -102,6 +102,32 @@ impl FixtureMessage {
         self
     }
 
+    /// Replace the default `Message-ID: <fixture-{uid}@fake-imap.test>`
+    /// header with `value`, or drop the header entirely with `None` — for
+    /// duplicate, look-alike and missing Message-ID cases.
+    #[allow(dead_code)] // see with_header's comment: per-binary usage varies
+    pub fn with_message_id(mut self, value: Option<&str>) -> Self {
+        let lines: Vec<String> = self
+            .raw
+            .split("\r\n")
+            .scan(true, |in_headers, line| {
+                if line.is_empty() {
+                    *in_headers = false;
+                }
+                let is_mid = *in_headers
+                    && (line.starts_with("Message-ID:") || line.starts_with("Message-Id:"));
+                Some(match (is_mid, value) {
+                    (true, Some(v)) => Some(format!("Message-ID: {v}")),
+                    (true, None) => None,
+                    (false, _) => Some(line.to_string()),
+                })
+            })
+            .flatten()
+            .collect();
+        self.raw = lines.join("\r\n");
+        self
+    }
+
     /// Pre-mark this message `\Deleted` (flagged but not yet expunged), the
     /// state another mail client can leave a message in. A move must never
     /// expunge it as a side effect.
@@ -634,8 +660,10 @@ async fn serve_connection(
 }
 
 /// `UID SEARCH <criteria>`. Three shapes are understood: `HEADER Message-ID
-/// "<id>"` (milestone 6's Proton dedupe path — matches against the
-/// currently-selected mailbox's messages), `DELETED` (messages marked
+/// "<id>"` (matches against the currently-selected mailbox's messages, as
+/// a case-insensitive substring of the header value, which is what RFC 3501
+/// section 6.4.4 requires of a real server, so callers must compare the hits
+/// exactly themselves), `DELETED` (messages marked
 /// `\Deleted`, checked before a plain-EXPUNGE move), and everything else, which keeps
 /// milestone 0's behavior of matching every seeded message (the only
 /// criterion the real client's plain `ALL`-style search ever sent before
@@ -661,7 +689,12 @@ async fn handle_uid_search(
             mb.map(|mb| {
                 mb.messages
                     .iter()
-                    .filter(|m| m.message_id().as_deref() == Some(wanted))
+                    .filter(|m| {
+                        m.message_id().is_some_and(|id| {
+                            id.to_ascii_lowercase()
+                                .contains(&wanted.to_ascii_lowercase())
+                        })
+                    })
                     .map(|m| m.uid)
                     .collect()
             })

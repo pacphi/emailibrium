@@ -27,6 +27,40 @@ pub struct FolderOrLabel {
     pub is_system: bool,
 }
 
+/// What undo needs to find an archived message again, saved in the undo
+/// journal at archive time.
+///
+/// Gmail and Outlook ids are stable across an archive, so undo reuses the
+/// same id (`SameId`). An IMAP UID is not: it is a number inside one
+/// folder, and a move gives the message a new one. So an IMAP archive
+/// records the message's `Message-ID` header and the folder it was moved
+/// to, and undo searches that folder for it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UndoHandle {
+    SameId,
+    ImapMessageId { folder: String, message_id: String },
+}
+
+/// Result of [`EmailProvider::archive_for_undo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveOutcome {
+    /// Moved; keep this handle to undo it.
+    Archived(UndoHandle),
+    /// Left where it was, because it could not be undone later (or is no
+    /// longer there). The reason is shown to the user.
+    Skipped(String),
+}
+
+/// Result of [`EmailProvider::restore_from_archive`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    Restored,
+    /// Nothing was moved, because the message could not be found exactly
+    /// once. The reason is shown to the user.
+    Skipped(String),
+}
+
 /// Errors from email provider operations.
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
@@ -146,6 +180,37 @@ pub trait EmailProvider: Send + Sync {
         Err(ProviderError::ConfigError(
             "unarchive not supported by this provider".into(),
         ))
+    }
+
+    /// Archive a message and return what undo needs to find it again.
+    /// The default suits providers whose ids survive an archive (Gmail,
+    /// Outlook); IMAP overrides it.
+    async fn archive_for_undo(
+        &self,
+        access_token: &str,
+        id: &str,
+    ) -> Result<ArchiveOutcome, ProviderError> {
+        self.archive_message(access_token, id).await?;
+        Ok(ArchiveOutcome::Archived(UndoHandle::SameId))
+    }
+
+    /// Undo [`Self::archive_for_undo`]. The default handles `SameId`;
+    /// a provider that hands out another handle must override this.
+    async fn restore_from_archive(
+        &self,
+        access_token: &str,
+        id: &str,
+        handle: &UndoHandle,
+    ) -> Result<RestoreOutcome, ProviderError> {
+        match handle {
+            UndoHandle::SameId => {
+                self.unarchive_message(access_token, id).await?;
+                Ok(RestoreOutcome::Restored)
+            }
+            UndoHandle::ImapMessageId { .. } => Err(ProviderError::ConfigError(
+                "this provider cannot restore by Message-ID".into(),
+            )),
+        }
     }
 
     /// List all available folders and labels for the account.

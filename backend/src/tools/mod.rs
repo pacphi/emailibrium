@@ -219,16 +219,20 @@ pub fn declarations() -> Vec<ToolDecl> {
         ),
         declare(
             "era_archive_apply",
-            "Archive every message era_archive_preview identified, locally \
-             (see module doc — not yet a live provider write). Requires the \
-             exact batch_key the matching preview returned; rejected otherwise.",
+            "Archive every message era_archive_preview identified, on the real \
+             mailbox. Requires the exact batch_key the matching preview \
+             returned; rejected otherwise. A message whose archive could not \
+             be undone (an IMAP message with no Message-ID) is left in place \
+             and listed under `skipped`.",
             schema_for::<sp::EraArchiveApplyRequest>(),
             staff::write_tools::era_archive_apply_tool,
         ),
         declare(
             "era_archive_undo",
             "Reverse a prior era_archive_apply by its batch_key. One-shot: \
-             fails if already undone or never applied.",
+             fails if already undone or never applied. A message that cannot \
+             be found exactly once (IMAP undo searches by Message-ID) is \
+             listed under `skipped`, left archived, and stays undoable.",
             schema_for::<sp::EraArchiveUndoRequest>(),
             staff::write_tools::era_archive_undo_tool,
         ),
@@ -243,15 +247,19 @@ pub fn declarations() -> Vec<ToolDecl> {
         declare(
             "closeout_apply",
             "Apply a close-out: archive every 'done' item closeout_preview \
-             identified, locally (see module doc). Requires the exact \
-             batch_key the matching preview returned; rejected otherwise.",
+             identified, on the real mailbox. Requires the exact batch_key \
+             the matching preview returned; rejected otherwise. A message \
+             whose archive could not be undone is left in place and listed \
+             under `skipped`.",
             schema_for::<sp::CloseoutApplyRequest>(),
             staff::write_tools::closeout_apply_tool,
         ),
         declare(
             "closeout_undo",
             "Reverse a prior closeout_apply by its batch_key. One-shot: fails \
-             if already undone or never applied.",
+             if already undone or never applied. A message that cannot be \
+             found exactly once is listed under `skipped`, left archived, and \
+             stays undoable.",
             schema_for::<sp::CloseoutUndoRequest>(),
             staff::write_tools::closeout_undo_tool,
         ),

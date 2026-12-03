@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-03-25
+- **Updated**: 2026-12-03 — IMAP undo of an archive now finds the message by its `Message-ID` header, not the UID saved before the move. See section 8, "Undoing an archive".
 - **Updated**: 2026-12-02 — On Gmail over IMAP, labels are now written as real Gmail labels (`X-GM-LABELS`), not IMAP keywords. A live run on fastnsilver showed that a keyword written on Gmail is not a Gmail label. See section 8.
 - **Updated**: 2026-10-29 — IMAP is now built: single-message moves that never erase other mail, and a label strategy per IMAP provider (mail-agent milestone 6). See section 8.
 - **Extends**: DDD-005 (Account Management Domain)
@@ -119,6 +120,15 @@ The frontend does not need to know which provider the account uses. The `kind` f
 **Gmail.** A `Generic` account is treated as Gmail when the logged-in server offers `X-GM-EXT-1`, checked on every label write. On Gmail an IMAP keyword is stored but is not a label: it is missing from the message's `X-GM-LABELS` and does not show in Gmail (live check on fastnsilver, 2 Dec 2026). So both label writes — `label_message`/`remove_labels` and `move_message` with `MoveKind::Label`, which the plan engine's apply uses — send `UID STORE ±X-GM-LABELS` instead, following [Google's IMAP extensions page](https://developers.google.com/workspace/gmail/imap/imap-extensions). `PERMANENTFLAGS` doesn't apply to Gmail labels, so Gmail never takes the folder route. If `CAPABILITY` can't be read, the write is refused instead of falling back to keywords. Labels pass the same `atom` check as keywords; it rejects `\`, so a label write can never name a Gmail system label such as `\Inbox` or `\Trash`.
 
 A `Generic` mailbox keeps keywords when its `PERMANENTFLAGS` contains `\*`, names the keyword, or is not sent at all (RFC 3501 section 7.1). Every keyword is checked against the RFC 3501 `atom` rule before any `STORE` is sent, so label text can't split into two keywords or inject command text; a label that fails the check is rejected and nothing is written.
+
+**Undoing an archive.** An IMAP UID is a number inside one folder, and a move gives the message a new one, so the UID saved before an archive can name a different message afterwards. IMAP undo therefore finds the message by its `Message-ID` header (decided by Chris, 3 Dec 2026):
+
+1. `archive_for_undo` reads the message's `Message-ID` by UID, moves it, and returns the `Message-ID` and the destination folder. The write tools save both in the undo journal.
+2. A message is left in place, and listed with a reason, when undo could not find it again later: it has no `Message-ID`, its `Message-ID` fails the same RFC 5322 check used before any `SEARCH`, or its UID is no longer in the mailbox (so a stale UID never counts as archived).
+3. `restore_from_archive` selects the journaled folder (not the current archive setting), searches `HEADER Message-ID`, and re-reads each hit, because that search is a case-insensitive substring match (RFC 3501 section 6.4.4). It moves the message back only when exactly one message has exactly that id; none or several is a skip with a reason, and nothing moves.
+4. A skipped message stays in the journal entry, so a later undo can retry it; the entry is marked undone once nothing is left. A journal row with no saved `Message-ID` (written before this change) is skipped for IMAP, never acted on by UID. Gmail and Outlook ids survive an archive, so their undo still uses the same id.
+
+The local `emails` row keeps the UID from before the archive. After an undo, the message has another new UID, so it must be re-synced before it can be archived again; until then, archiving it is a skip, not a silent no-op.
 
 A provider-adapter conformance suite (`backend/tests/provider_conformance.rs`) applies the same labels on every profile against an in-process fake IMAP server and checks that undo restores the same mailbox state, and that archive → unarchive does too under each move strategy.
 

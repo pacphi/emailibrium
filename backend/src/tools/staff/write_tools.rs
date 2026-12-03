@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cleanup::domain::kind::Kind;
 use crate::db::entities::emails;
+use crate::email::provider::{ArchiveOutcome, RestoreOutcome, UndoHandle};
 use crate::tools::staff::scan::{scan_mail_with_ids, Candidate};
 use crate::tools::{ToolContext, ToolError};
 
@@ -52,6 +53,19 @@ use crate::tools::{ToolContext, ToolError};
 struct JournalItem {
     email_id: String,
     provider_message_id: String,
+    /// What undo needs to find the message again (an IMAP message's
+    /// `Message-ID` and folder). Absent on rows written before 3 Dec 2026:
+    /// those still undo on Gmail/Outlook, and are skipped on IMAP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    undo: Option<UndoHandle>,
+}
+
+/// A message an apply left in place, or an undo could not restore, and why.
+/// Nothing was moved for it.
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedItem {
+    pub email_id: String,
+    pub reason: String,
 }
 
 /// Set `emails.is_archived` for one row — the local-state half of a real
@@ -81,8 +95,9 @@ async fn archive_for_real(
     ctx: &Arc<ToolContext>,
     account_id: &str,
     candidate: &Candidate,
-) -> Result<(), ToolError> {
-    ctx.mail_writer()?
+) -> Result<ArchiveOutcome, ToolError> {
+    let outcome = ctx
+        .mail_writer()?
         .archive(account_id, &candidate.provider_message_id)
         .await
         .map_err(|e| {
@@ -91,18 +106,22 @@ async fn archive_for_real(
                 candidate.provider_message_id
             ))
         })?;
-    set_archived_locally(ctx, &candidate.email_id, true).await
+    if matches!(outcome, ArchiveOutcome::Archived(_)) {
+        set_archived_locally(ctx, &candidate.email_id, true).await?;
+    }
+    Ok(outcome)
 }
 
 /// Reverse of [`archive_for_real`]: unarchive on the real mailbox first,
-/// then mirror locally.
+/// then mirror locally (only when the message was really restored).
 async fn unarchive_for_real(
     ctx: &Arc<ToolContext>,
     account_id: &str,
     item: &JournalItem,
-) -> Result<(), ToolError> {
-    ctx.mail_writer()?
-        .unarchive(account_id, &item.provider_message_id)
+) -> Result<RestoreOutcome, ToolError> {
+    let outcome = ctx
+        .mail_writer()?
+        .unarchive(account_id, &item.provider_message_id, item.undo.as_ref())
         .await
         .map_err(|e| {
             ToolError::Database(format!(
@@ -110,7 +129,67 @@ async fn unarchive_for_real(
                 item.provider_message_id
             ))
         })?;
-    set_archived_locally(ctx, &item.email_id, false).await
+    if outcome == RestoreOutcome::Restored {
+        set_archived_locally(ctx, &item.email_id, false).await?;
+    }
+    Ok(outcome)
+}
+
+/// Archive every candidate for real, collecting journal items for the ones
+/// that moved and the reasons for the ones left in place.
+async fn archive_all(
+    ctx: &Arc<ToolContext>,
+    account_id: &str,
+    candidates: &[Candidate],
+) -> Result<(Vec<JournalItem>, Vec<SkippedItem>), ToolError> {
+    let mut items = Vec::with_capacity(candidates.len());
+    let mut skipped = Vec::new();
+    for c in candidates {
+        match archive_for_real(ctx, account_id, c).await? {
+            ArchiveOutcome::Archived(handle) => items.push(JournalItem {
+                email_id: c.email_id.clone(),
+                provider_message_id: c.provider_message_id.clone(),
+                undo: Some(handle),
+            }),
+            ArchiveOutcome::Skipped(reason) => skipped.push(SkippedItem {
+                email_id: c.email_id.clone(),
+                reason,
+            }),
+        }
+    }
+    Ok((items, skipped))
+}
+
+/// Undo every item of one journal entry. Restored items are done; skipped
+/// ones stay in the journal entry, so a later undo can retry them. The
+/// entry is marked undone only once nothing is left.
+async fn restore_all(
+    ctx: &Arc<ToolContext>,
+    account_id: &str,
+    journal_id: &str,
+    items: &[JournalItem],
+) -> Result<(usize, Vec<SkippedItem>), ToolError> {
+    let mut restored = 0;
+    let mut leftovers = Vec::new();
+    let mut skipped = Vec::new();
+    for item in items {
+        match unarchive_for_real(ctx, account_id, item).await? {
+            RestoreOutcome::Restored => restored += 1,
+            RestoreOutcome::Skipped(reason) => {
+                leftovers.push(item.clone());
+                skipped.push(SkippedItem {
+                    email_id: item.email_id.clone(),
+                    reason,
+                });
+            }
+        }
+    }
+    if leftovers.is_empty() {
+        mark_undone(ctx, journal_id).await?;
+    } else {
+        replace_journal_items(ctx, journal_id, &leftovers).await?;
+    }
+    Ok((restored, skipped))
 }
 
 /// Hash a sorted candidate-id list into a confirmation key, the same role a
@@ -174,6 +253,8 @@ async fn insert_journal(
 /// already undone or never applied -- undo is one-shot, not idempotent,
 /// because re-running unarchive_message against a message the user has
 /// since deliberately re-archived would be a real, surprising mutation.
+/// The one exception is an undo that skipped some items: the entry then
+/// keeps only those items (never restored), so a retry touches nothing else.
 async fn load_undoable_journal(
     ctx: &Arc<ToolContext>,
     key: &str,
@@ -203,6 +284,25 @@ async fn load_undoable_journal(
     let items: Vec<JournalItem> = serde_json::from_str(&items_json)
         .map_err(|e| ToolError::Database(format!("parsing journal items: {e}")))?;
     Ok((journal_id, items))
+}
+
+async fn replace_journal_items(
+    ctx: &Arc<ToolContext>,
+    journal_id: &str,
+    items: &[JournalItem],
+) -> Result<(), ToolError> {
+    let items_json = serde_json::to_string(items)
+        .map_err(|e| ToolError::Database(format!("serializing journal items: {e}")))?;
+    let conn = ctx.conn();
+    let backend = conn.get_database_backend();
+    conn.execute_raw(Statement::from_sql_and_values(
+        backend,
+        "UPDATE operation_journal SET items_json = $1 WHERE id = $2",
+        [items_json.into(), journal_id.into()],
+    ))
+    .await
+    .map_err(|e| ToolError::Database(format!("updating operation_journal: {e}")))?;
+    Ok(())
 }
 
 async fn mark_undone(ctx: &Arc<ToolContext>, journal_id: &str) -> Result<(), ToolError> {
@@ -254,6 +354,8 @@ pub async fn era_archive_preview(
 pub struct EraArchiveApplyResult {
     pub archived_count: usize,
     pub batch_key: String,
+    /// Left in place, with why (for example, no `Message-ID` to undo by).
+    pub skipped: Vec<SkippedItem>,
 }
 
 pub async fn era_archive_apply(
@@ -272,29 +374,27 @@ pub async fn era_archive_apply(
         return Ok(EraArchiveApplyResult {
             archived_count: 0,
             batch_key: expected,
+            skipped: Vec::new(),
         });
     }
 
-    let mut items = Vec::with_capacity(candidates.len());
-    for c in &candidates {
-        archive_for_real(ctx, account_id, c).await?;
-        items.push(JournalItem {
-            email_id: c.email_id.clone(),
-            provider_message_id: c.provider_message_id.clone(),
-        });
+    let (items, skipped) = archive_all(ctx, account_id, &candidates).await?;
+    if !items.is_empty() {
+        insert_journal(ctx, account_id, "era_archive", &expected, &items).await?;
     }
-
-    insert_journal(ctx, account_id, "era_archive", &expected, &items).await?;
 
     Ok(EraArchiveApplyResult {
         archived_count: items.len(),
         batch_key: expected,
+        skipped,
     })
 }
 
 #[derive(Debug, Serialize)]
 pub struct EraArchiveUndoResult {
     pub restored_count: usize,
+    /// Not restored, with why; still undoable by the same batch key.
+    pub skipped: Vec<SkippedItem>,
 }
 
 pub async fn era_archive_undo(
@@ -303,14 +403,10 @@ pub async fn era_archive_undo(
     batch_key: &str,
 ) -> Result<EraArchiveUndoResult, ToolError> {
     let (journal_id, items) = load_undoable_journal(ctx, batch_key).await?;
-
-    for item in &items {
-        unarchive_for_real(ctx, account_id, item).await?;
-    }
-
-    mark_undone(ctx, &journal_id).await?;
+    let (restored_count, skipped) = restore_all(ctx, account_id, &journal_id, &items).await?;
     Ok(EraArchiveUndoResult {
-        restored_count: items.len(),
+        restored_count,
+        skipped,
     })
 }
 
@@ -409,6 +505,8 @@ pub async fn closeout_preview(
 pub struct CloseoutApplyResult {
     pub archived_count: usize,
     pub batch_key: String,
+    /// Left in place, with why (for example, no `Message-ID` to undo by).
+    pub skipped: Vec<SkippedItem>,
 }
 
 pub async fn closeout_apply(
@@ -430,29 +528,27 @@ pub async fn closeout_apply(
         return Ok(CloseoutApplyResult {
             archived_count: 0,
             batch_key: expected,
+            skipped: Vec::new(),
         });
     }
 
-    let mut items = Vec::with_capacity(to_archive.len());
-    for c in &to_archive {
-        archive_for_real(ctx, account_id, c).await?;
-        items.push(JournalItem {
-            email_id: c.email_id.clone(),
-            provider_message_id: c.provider_message_id.clone(),
-        });
+    let (items, skipped) = archive_all(ctx, account_id, &to_archive).await?;
+    if !items.is_empty() {
+        insert_journal(ctx, account_id, "closeout", &expected, &items).await?;
     }
-
-    insert_journal(ctx, account_id, "closeout", &expected, &items).await?;
 
     Ok(CloseoutApplyResult {
         archived_count: items.len(),
         batch_key: expected,
+        skipped,
     })
 }
 
 #[derive(Debug, Serialize)]
 pub struct CloseoutUndoResult {
     pub restored_count: usize,
+    /// Not restored, with why; still undoable by the same batch key.
+    pub skipped: Vec<SkippedItem>,
 }
 
 pub async fn closeout_undo(
@@ -461,14 +557,10 @@ pub async fn closeout_undo(
     batch_key: &str,
 ) -> Result<CloseoutUndoResult, ToolError> {
     let (journal_id, items) = load_undoable_journal(ctx, batch_key).await?;
-
-    for item in &items {
-        unarchive_for_real(ctx, account_id, item).await?;
-    }
-
-    mark_undone(ctx, &journal_id).await?;
+    let (restored_count, skipped) = restore_all(ctx, account_id, &journal_id, &items).await?;
     Ok(CloseoutUndoResult {
-        restored_count: items.len(),
+        restored_count,
+        skipped,
     })
 }
 

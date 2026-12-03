@@ -9,7 +9,10 @@ use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use super::provider::{EmailProvider, FolderOrLabel, MoveKind, ProviderError, SendDraft};
+use super::provider::{
+    ArchiveOutcome, EmailProvider, FolderOrLabel, MoveKind, ProviderError, RestoreOutcome,
+    SendDraft, UndoHandle,
+};
 use super::types::{EmailMessage, EmailPage, ListParams, OAuthTokens};
 
 // ---------------------------------------------------------------------------
@@ -133,6 +136,19 @@ impl ProviderProfile {
             _ => Self::Generic,
         }
     }
+}
+
+/// What reading one message's `Message-ID` by UID found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MessageIdLookup {
+    /// On-the-wire `<...>` form, safe to put in a `SEARCH` command.
+    Found(String),
+    /// No message has that UID in the selected mailbox.
+    NoSuchUid,
+    /// The message has no `Message-ID` header.
+    NoHeader,
+    /// The header holds characters that cannot be searched for safely.
+    Unsafe,
 }
 
 /// Which label namespace (`cleanup::domain::label_namespace`) a label string
@@ -1100,13 +1116,13 @@ impl ImapProvider {
         Ok(())
     }
 
-    /// Fetch the RFC 822 `Message-ID` of a message in the currently-selected
-    /// mailbox, by UID. Used to re-find a Proton `COPY`'d message in a
-    /// `Labels/*` mailbox, where it has a different UID.
-    async fn fetch_message_id(
+    /// Read the RFC 822 `Message-ID` of a message in the currently-selected
+    /// mailbox, by UID, in the header's on-the-wire `<...>` form. Says which
+    /// way it failed, so a caller can skip a message instead of erroring.
+    async fn lookup_message_id(
         session: &mut ImapSession,
         uid: &str,
-    ) -> Result<String, ProviderError> {
+    ) -> Result<MessageIdLookup, ProviderError> {
         let fetches = session
             .uid_fetch(uid, "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]")
             .await
@@ -1115,10 +1131,9 @@ impl ImapProvider {
             .await
             .map_err(|e| ProviderError::RequestFailed(format!("FETCH stream failed: {e}")))?;
 
-        let header_bytes = fetches
-            .first()
-            .and_then(|f| f.header())
-            .ok_or_else(|| ProviderError::NotFound(format!("Message UID {uid} not found")))?;
+        let Some(header_bytes) = fetches.first().and_then(|f| f.header()) else {
+            return Ok(MessageIdLookup::NoSuchUid);
+        };
 
         let parsed = mail_parser::MessageParser::default()
             .parse(header_bytes)
@@ -1128,17 +1143,64 @@ impl ImapProvider {
 
         // mail-parser returns the id without its angle brackets; the SEARCH
         // term (and the validator) use the header's on-the-wire `<...>` form.
-        let message_id = parsed
-            .message_id()
-            .map(|s| format!("<{s}>"))
-            .ok_or_else(|| {
-                ProviderError::ConfigError(format!(
-                "message UID {uid} has no Message-ID header; Proton cross-mailbox dedupe needs one"
-            ))
-            })?;
+        let Some(message_id) = parsed.message_id().map(|s| format!("<{s}>")) else {
+            return Ok(MessageIdLookup::NoHeader);
+        };
+        if Self::validate_message_id_for_imap_search(&message_id).is_err() {
+            return Ok(MessageIdLookup::Unsafe);
+        }
+        Ok(MessageIdLookup::Found(message_id))
+    }
 
-        Self::validate_message_id_for_imap_search(&message_id)?;
-        Ok(message_id)
+    /// Fetch the RFC 822 `Message-ID` of a message in the currently-selected
+    /// mailbox, by UID. Used to re-find a Proton `COPY`'d message in a
+    /// `Labels/*` mailbox, where it has a different UID.
+    async fn fetch_message_id(
+        session: &mut ImapSession,
+        uid: &str,
+    ) -> Result<String, ProviderError> {
+        match Self::lookup_message_id(session, uid).await? {
+            MessageIdLookup::Found(message_id) => Ok(message_id),
+            MessageIdLookup::NoSuchUid => Err(ProviderError::NotFound(format!(
+                "Message UID {uid} not found"
+            ))),
+            MessageIdLookup::NoHeader => Err(ProviderError::ConfigError(format!(
+                "message UID {uid} has no Message-ID header; Proton cross-mailbox dedupe needs one"
+            ))),
+            MessageIdLookup::Unsafe => Err(ProviderError::ConfigError(
+                "Message-ID contains characters not valid in RFC 5322 (rejected before use in \
+                 an IMAP SEARCH command)"
+                    .to_string(),
+            )),
+        }
+    }
+
+    /// The UIDs in the selected mailbox whose `Message-ID` is exactly
+    /// `message_id`. `HEADER` search is a case-insensitive substring match
+    /// (RFC 3501 section 6.4.4), so each hit is re-read and compared.
+    async fn exact_message_id_uids(
+        session: &mut ImapSession,
+        message_id: &str,
+    ) -> Result<Vec<u32>, ProviderError> {
+        Self::validate_message_id_for_imap_search(message_id)?;
+        let found: std::collections::HashSet<u32> = session
+            .uid_search(format!("HEADER Message-ID \"{message_id}\""))
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("UID SEARCH failed: {e}")))?;
+        let mut hits: Vec<u32> = found.into_iter().collect();
+        hits.sort_unstable();
+
+        let mut exact = Vec::new();
+        for uid in hits {
+            if let MessageIdLookup::Found(id) =
+                Self::lookup_message_id(session, &uid.to_string()).await?
+            {
+                if id == message_id {
+                    exact.push(uid);
+                }
+            }
+        }
+        Ok(exact)
     }
 
     /// Reject a `Message-ID` before it's interpolated into a raw IMAP
@@ -1747,6 +1809,96 @@ impl EmailProvider for ImapProvider {
 
         let _ = session.logout().await;
         Ok(())
+    }
+
+    /// Archive one message and record its `Message-ID` and the folder it
+    /// went to, so undo can find it after the move gives it a new UID.
+    /// A message undo could not find again (no `Message-ID`, or one unsafe
+    /// to search for) is left in place, and so is a UID that is no longer
+    /// in the mailbox: a stale UID would otherwise "succeed" with no effect.
+    async fn archive_for_undo(
+        &self,
+        _access_token: &str,
+        id: &str,
+    ) -> Result<ArchiveOutcome, ProviderError> {
+        self.validate_config()?;
+        id.parse::<u32>().map_err(|_| {
+            ProviderError::RequestFailed(format!("expected a single IMAP UID, got '{id}'"))
+        })?;
+
+        let (mut session, _) = self.connect_and_select().await?;
+        let mailbox = &self.config.mailbox;
+        let folder = &self.config.archive_folder;
+        let outcome = match Self::lookup_message_id(&mut session, id).await? {
+            MessageIdLookup::NoSuchUid => ArchiveOutcome::Skipped(format!(
+                "UID {id} is no longer in '{mailbox}' (it may have moved since the last sync)"
+            )),
+            MessageIdLookup::NoHeader => ArchiveOutcome::Skipped(format!(
+                "UID {id} has no Message-ID header, so archiving it could not be undone; \
+                 left in '{mailbox}'"
+            )),
+            MessageIdLookup::Unsafe => ArchiveOutcome::Skipped(format!(
+                "UID {id} has a Message-ID that cannot be searched for safely, so archiving \
+                 it could not be undone; left in '{mailbox}'"
+            )),
+            MessageIdLookup::Found(message_id) => {
+                Self::move_uid(&mut session, id, folder).await?;
+                ArchiveOutcome::Archived(UndoHandle::ImapMessageId {
+                    folder: folder.clone(),
+                    message_id,
+                })
+            }
+        };
+
+        let _ = session.logout().await;
+        Ok(outcome)
+    }
+
+    /// Undo [`Self::archive_for_undo`]: search the journaled folder for the
+    /// journaled `Message-ID` and move the message back only when exactly one
+    /// message has exactly that id. A saved UID (`SameId`) is refused: after
+    /// a move it may name a different message.
+    async fn restore_from_archive(
+        &self,
+        _access_token: &str,
+        _id: &str,
+        handle: &UndoHandle,
+    ) -> Result<RestoreOutcome, ProviderError> {
+        let UndoHandle::ImapMessageId { folder, message_id } = handle else {
+            return Err(ProviderError::ConfigError(
+                "IMAP undo needs the message's Message-ID; a UID saved before the move \
+                 may now name a different message"
+                    .into(),
+            ));
+        };
+        Self::validate_message_id_for_imap_search(message_id)?;
+        self.validate_config()?;
+
+        let mut session = self.connect().await?;
+        session
+            .select(folder)
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("SELECT '{folder}' failed: {e}")))?;
+
+        let exact = Self::exact_message_id_uids(&mut session, message_id).await?;
+        let outcome = match exact.as_slice() {
+            [] => RestoreOutcome::Skipped(format!(
+                "no message in '{folder}' has Message-ID {message_id}; it may have been moved \
+                 or deleted since"
+            )),
+            [uid] => {
+                Self::move_uid(&mut session, &uid.to_string(), &self.config.mailbox).await?;
+                RestoreOutcome::Restored
+            }
+            many => RestoreOutcome::Skipped(format!(
+                "{} messages in '{folder}' have Message-ID {message_id}; nothing moved, so \
+                 the wrong one is never restored",
+                many.len()
+            )),
+        };
+
+        let _ = session.logout().await;
+        Ok(outcome)
     }
 
     /// List all IMAP mailboxes as folders.

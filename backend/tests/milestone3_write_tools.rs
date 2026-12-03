@@ -15,11 +15,14 @@
 //! apply/undo/re-apply-no-op, and a close-out that empties the inbox
 //! (except Keep items) and undoes.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use emailibrium::db::entities::{connected_accounts, emails};
-use emailibrium::email::provider::{EmailProvider, ProviderError};
+use emailibrium::email::provider::{
+    ArchiveOutcome, EmailProvider, ProviderError, RestoreOutcome, UndoHandle,
+};
 use emailibrium::email::types::{EmailMessage, EmailPage, ListParams, OAuthTokens};
 use emailibrium::tools::staff::params::{
     CloseoutApplyRequest, CloseoutPreviewRequest, CloseoutUndoRequest, EraArchiveApplyRequest,
@@ -30,7 +33,7 @@ use emailibrium::tools::staff::write_tools::{
     era_archive_preview_tool, era_archive_undo_tool,
 };
 use emailibrium::tools::ToolContext;
-use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
 
 const ACCOUNT_ID: &str = "33333333-3333-3333-3333-333333333333";
 
@@ -40,10 +43,24 @@ const ACCOUNT_ID: &str = "33333333-3333-3333-3333-333333333333";
 /// unreachable from the code under test and panics loudly if ever called,
 /// so a future change accidentally depending on one fails obviously rather
 /// than silently returning a wrong default.
+///
+/// It behaves like the IMAP provider at the undo-handle level: an archive
+/// returns a `Message-ID` handle, and ids in `skip_archive` /
+/// `skip_restore` are left in place with a reason, as a real IMAP server
+/// does for a message with no `Message-ID` or an ambiguous one.
 #[derive(Default)]
 struct RecordingProvider {
     archived: Mutex<Vec<String>>,
     unarchived: Mutex<Vec<String>>,
+    skip_archive: Mutex<HashSet<String>>,
+    skip_restore: Mutex<HashSet<String>>,
+}
+
+fn fixture_handle(id: &str) -> UndoHandle {
+    UndoHandle::ImapMessageId {
+        folder: "Archive".to_string(),
+        message_id: format!("<{id}@fixture.test>"),
+    }
 }
 
 #[async_trait]
@@ -72,9 +89,36 @@ impl EmailProvider for RecordingProvider {
         self.archived.lock().unwrap().push(id.to_string());
         Ok(())
     }
-    async fn unarchive_message(&self, _access_token: &str, id: &str) -> Result<(), ProviderError> {
+    async fn unarchive_message(&self, _access_token: &str, _id: &str) -> Result<(), ProviderError> {
+        unreachable!("IMAP undo never unarchives by the saved UID")
+    }
+    async fn archive_for_undo(
+        &self,
+        access_token: &str,
+        id: &str,
+    ) -> Result<ArchiveOutcome, ProviderError> {
+        if self.skip_archive.lock().unwrap().contains(id) {
+            return Ok(ArchiveOutcome::Skipped(format!("{id} has no Message-ID")));
+        }
+        self.archive_message(access_token, id).await?;
+        Ok(ArchiveOutcome::Archived(fixture_handle(id)))
+    }
+    async fn restore_from_archive(
+        &self,
+        _access_token: &str,
+        id: &str,
+        handle: &UndoHandle,
+    ) -> Result<RestoreOutcome, ProviderError> {
+        assert_eq!(
+            handle,
+            &fixture_handle(id),
+            "undo uses the journaled handle"
+        );
+        if self.skip_restore.lock().unwrap().contains(id) {
+            return Ok(RestoreOutcome::Skipped(format!("2 messages share {id}")));
+        }
         self.unarchived.lock().unwrap().push(id.to_string());
-        Ok(())
+        Ok(RestoreOutcome::Restored)
     }
     async fn label_message(
         &self,
@@ -120,6 +164,9 @@ fn ctx_with_recording_provider(
     (ctx, recorder)
 }
 
+/// Mirrors `main.rs`'s `OrchestratorMailWriter` for an IMAP account
+/// (the seeded account's provider): the same `undo_handle_for` policy, then
+/// the same provider calls.
 struct DirectMailWriter(Arc<RecordingProvider>);
 
 #[async_trait]
@@ -128,9 +175,9 @@ impl emailibrium::tools::mail_writer::MailWriter for DirectMailWriter {
         &self,
         _account_id: &str,
         provider_message_id: &str,
-    ) -> Result<(), emailibrium::tools::mail_writer::MailWriteError> {
+    ) -> Result<ArchiveOutcome, emailibrium::tools::mail_writer::MailWriteError> {
         self.0
-            .archive_message("test-token", provider_message_id)
+            .archive_for_undo("test-token", provider_message_id)
             .await
             .map_err(|e| emailibrium::tools::mail_writer::MailWriteError::Provider(e.to_string()))
     }
@@ -138,9 +185,17 @@ impl emailibrium::tools::mail_writer::MailWriter for DirectMailWriter {
         &self,
         _account_id: &str,
         provider_message_id: &str,
-    ) -> Result<(), emailibrium::tools::mail_writer::MailWriteError> {
+        undo: Option<&UndoHandle>,
+    ) -> Result<RestoreOutcome, emailibrium::tools::mail_writer::MailWriteError> {
+        let handle = match emailibrium::tools::mail_writer::undo_handle_for(
+            emailibrium::email::types::ProviderKind::Imap,
+            undo,
+        ) {
+            Ok(handle) => handle,
+            Err(why) => return Ok(RestoreOutcome::Skipped(why)),
+        };
         self.0
-            .unarchive_message("test-token", provider_message_id)
+            .restore_from_archive("test-token", provider_message_id, &handle)
             .await
             .map_err(|e| emailibrium::tools::mail_writer::MailWriteError::Provider(e.to_string()))
     }
@@ -503,6 +558,172 @@ async fn closeout_empties_the_inbox_except_keep_items_and_undoes() {
         "exactly one real unarchive_message call"
     );
     assert_eq!(unarchived[0], "provider-bulk-read-1");
+}
+
+/// Seeds two messages older than five years and returns the era preview's
+/// batch key.
+async fn seed_two_old_and_preview(
+    conn: &sea_orm::DatabaseConnection,
+    ctx: &Arc<ToolContext>,
+) -> String {
+    let now = chrono::Utc::now().naive_utc();
+    for (id, days) in [("old-1", 2000), ("old-2", 1900)] {
+        email_row(
+            id,
+            "a@old.example",
+            now - chrono::Duration::days(days),
+            true,
+        )
+        .insert(conn)
+        .await
+        .expect("seed");
+    }
+    let preview = era_archive_preview_tool(
+        ctx.clone(),
+        EraArchivePreviewRequest {
+            account_id: ACCOUNT_ID.to_string(),
+        },
+    )
+    .await
+    .expect("preview");
+    preview["batch_key"].as_str().unwrap().to_string()
+}
+
+async fn is_archived(conn: &sea_orm::DatabaseConnection, id: &str) -> bool {
+    emails::Entity::find_by_id(id.to_string())
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_archived
+}
+
+async fn era_apply(ctx: &Arc<ToolContext>, key: &str) -> serde_json::Value {
+    era_archive_apply_tool(
+        ctx.clone(),
+        EraArchiveApplyRequest {
+            account_id: ACCOUNT_ID.to_string(),
+            batch_key: key.to_string(),
+        },
+    )
+    .await
+    .expect("apply")
+}
+
+async fn era_undo(
+    ctx: &Arc<ToolContext>,
+    key: &str,
+) -> Result<serde_json::Value, emailibrium::tools::ToolError> {
+    era_archive_undo_tool(
+        ctx.clone(),
+        EraArchiveUndoRequest {
+            account_id: ACCOUNT_ID.to_string(),
+            batch_key: key.to_string(),
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn apply_leaves_a_message_it_could_not_undo_in_place_and_lists_it() {
+    let db = seeded_db().await;
+    let conn = db.sea_orm();
+    let (ctx, recorder) = ctx_with_recording_provider(db);
+    let key = seed_two_old_and_preview(&conn, &ctx).await;
+    recorder
+        .skip_archive
+        .lock()
+        .unwrap()
+        .insert("provider-old-2".to_string());
+
+    let applied = era_apply(&ctx, &key).await;
+
+    assert_eq!(applied["archived_count"], 1);
+    assert_eq!(applied["skipped"][0]["email_id"], "old-2");
+    assert!(applied["skipped"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Message-ID"));
+    assert!(is_archived(&conn, "old-1").await);
+    assert!(!is_archived(&conn, "old-2").await, "left in place");
+
+    let undone = era_undo(&ctx, &key).await.expect("undo");
+    assert_eq!(undone["restored_count"], 1);
+    assert_eq!(undone["skipped"].as_array().unwrap().len(), 0);
+    assert!(!is_archived(&conn, "old-1").await);
+    assert!(
+        era_undo(&ctx, &key).await.is_err(),
+        "fully undone: one-shot"
+    );
+}
+
+#[tokio::test]
+async fn an_undo_that_skips_a_message_keeps_it_undoable_and_nothing_else() {
+    let db = seeded_db().await;
+    let conn = db.sea_orm();
+    let (ctx, recorder) = ctx_with_recording_provider(db);
+    let key = seed_two_old_and_preview(&conn, &ctx).await;
+    era_apply(&ctx, &key).await;
+    recorder
+        .skip_restore
+        .lock()
+        .unwrap()
+        .insert("provider-old-1".to_string());
+
+    let first = era_undo(&ctx, &key).await.expect("undo");
+
+    assert_eq!(first["restored_count"], 1);
+    assert_eq!(first["skipped"][0]["email_id"], "old-1");
+    assert!(is_archived(&conn, "old-1").await, "skipped: still archived");
+    assert!(!is_archived(&conn, "old-2").await);
+
+    // Once the ambiguity is gone, a retry restores only the leftover.
+    recorder.skip_restore.lock().unwrap().clear();
+    let second = era_undo(&ctx, &key).await.expect("retry");
+    assert_eq!(second["restored_count"], 1);
+    assert!(!is_archived(&conn, "old-1").await);
+    assert_eq!(
+        *recorder.unarchived.lock().unwrap(),
+        vec!["provider-old-2".to_string(), "provider-old-1".to_string()],
+        "old-2 was restored once, never twice"
+    );
+    assert!(era_undo(&ctx, &key).await.is_err(), "now fully undone");
+}
+
+#[tokio::test]
+async fn an_imap_row_journaled_before_undo_handles_is_skipped_never_moved() {
+    let db = seeded_db().await;
+    let conn = db.sea_orm();
+    let (ctx, recorder) = ctx_with_recording_provider(db);
+    let key = seed_two_old_and_preview(&conn, &ctx).await;
+    era_apply(&ctx, &key).await;
+
+    // Rewrite the journal row in the shape written before 3 Dec 2026: no
+    // `undo` field, only the UID saved before the move.
+    let backend = conn.get_database_backend();
+    let old_shape = serde_json::json!([
+        {"email_id": "old-1", "provider_message_id": "provider-old-1"},
+        {"email_id": "old-2", "provider_message_id": "provider-old-2"},
+    ])
+    .to_string();
+    conn.execute_raw(sea_orm::Statement::from_sql_and_values(
+        backend,
+        "UPDATE operation_journal SET items_json = $1 WHERE batch_key = $2",
+        [old_shape.into(), key.clone().into()],
+    ))
+    .await
+    .expect("rewrite journal");
+
+    let undone = era_undo(&ctx, &key).await.expect("undo loads the old row");
+
+    assert_eq!(undone["restored_count"], 0);
+    assert_eq!(undone["skipped"].as_array().unwrap().len(), 2);
+    assert!(
+        recorder.unarchived.lock().unwrap().is_empty(),
+        "nothing moved"
+    );
+    assert!(is_archived(&conn, "old-1").await);
+    assert!(is_archived(&conn, "old-2").await);
 }
 
 #[tokio::test]

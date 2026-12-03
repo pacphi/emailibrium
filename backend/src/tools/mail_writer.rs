@@ -24,6 +24,7 @@
 use async_trait::async_trait;
 use thiserror::Error;
 
+use crate::email::provider::{ArchiveOutcome, RestoreOutcome, UndoHandle};
 use crate::email::types::ProviderKind;
 
 #[derive(Debug, Error)]
@@ -32,77 +33,93 @@ pub enum MailWriteError {
     AccountNotFound(String),
     #[error("provider error: {0}")]
     Provider(String),
-    /// IMAP UIDs are scoped per folder (`UIDVALIDITY`/`UIDNEXT` per folder —
-    /// docs/plan/mail-agent-2026-10.md, "Sync model"). `archive_message`'s
-    /// real IMAP implementation does `UID COPY` then `EXPUNGE` across two
-    /// folders, so the message gets a *different* UID in the Archive
-    /// folder; the UID captured before archiving is stale by the time undo
-    /// would use it there, and acting on it risks silently mutating an
-    /// unrelated message that happens to hold that UID in the Archive
-    /// folder's own namespace. Gmail and Outlook are unaffected (both use
-    /// stable, provider-assigned global message IDs that don't change on
-    /// archive), so this only refuses IMAP-provider undo. The real fix —
-    /// capturing the server's real destination UID from the `COPYUID`
-    /// (UIDPLUS) response at archive time, or a Message-ID-based lookup at
-    /// undo time — is deliberately not implemented here: it's real
-    /// IMAP-protocol work that needs a real server to build and test
-    /// against, not something to guess at against a fixture. Deferred as a
-    /// named follow-up, not silently skipped.
-    #[error(
-        "undo is not yet safe for IMAP-connected accounts: IMAP UIDs are per-folder, so the \
-         UID captured before archiving no longer identifies the message after the \
-         COPY+EXPUNGE that moved it — acting on it could mutate the wrong message. Refusing \
-         rather than risking that. (account: {0})"
-    )]
-    UndoUnsafeForImapUidReuse(String),
 }
 
 /// Archive/unarchive a message on the account's real mailbox. Scoped to
 /// exactly what milestone 3's write tools need today (era-archive,
 /// close-out); label/unlabel is not yet required by any built tool and is
 /// deliberately not added speculatively.
+///
+/// `archive` returns what undo needs to find the message again (an
+/// [`UndoHandle`], journaled by the caller), or why the message was left in
+/// place. `unarchive` takes the journaled handle, or `None` for a journal
+/// row written before handles existed.
 #[async_trait]
 pub trait MailWriter: Send + Sync {
     async fn archive(
         &self,
         account_id: &str,
         provider_message_id: &str,
-    ) -> Result<(), MailWriteError>;
+    ) -> Result<ArchiveOutcome, MailWriteError>;
 
     async fn unarchive(
         &self,
         account_id: &str,
         provider_message_id: &str,
-    ) -> Result<(), MailWriteError>;
+        undo: Option<&UndoHandle>,
+    ) -> Result<RestoreOutcome, MailWriteError>;
 }
 
-/// Whether undo is currently safe for a given provider — see
-/// [`MailWriteError::UndoUnsafeForImapUidReuse`] for the full rationale.
-/// A pure, directly-testable policy check: the real `MailWriter`
+/// The undo handle to use for one journaled message, or why it must be
+/// skipped. A pure, directly-testable policy check: the real `MailWriter`
 /// implementation (`main.rs`'s `OrchestratorMailWriter`) calls this before
 /// issuing any real unarchive request.
-pub fn check_undo_supported(kind: ProviderKind, account_id: &str) -> Result<(), MailWriteError> {
-    if kind == ProviderKind::Imap {
-        return Err(MailWriteError::UndoUnsafeForImapUidReuse(
-            account_id.to_string(),
-        ));
+///
+/// IMAP UIDs are numbers inside one folder (`UIDVALIDITY`/`UIDNEXT` per
+/// folder), and an archive moves the message to another folder, where it
+/// gets a different UID. A UID saved before the archive can name an
+/// unrelated message afterwards, so IMAP undo is only ever done by the
+/// journaled `Message-ID` (Chris, 3 Dec 2026). A row with no handle (written
+/// before 3 Dec 2026) or a `SameId` handle is skipped for IMAP, never acted
+/// on. Gmail and Outlook ids survive an archive, so `SameId` is safe there.
+pub fn undo_handle_for(
+    kind: ProviderKind,
+    journaled: Option<&UndoHandle>,
+) -> Result<UndoHandle, String> {
+    match (kind, journaled) {
+        (ProviderKind::Imap, None | Some(UndoHandle::SameId)) => Err(
+            "archived without a saved Message-ID, so this IMAP message cannot be found safely \
+             after the move; restore it by hand"
+                .to_string(),
+        ),
+        (_, Some(handle)) => Ok(handle.clone()),
+        (_, None) => Ok(UndoHandle::SameId),
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn undo_is_refused_for_imap_accounts() {
-        let err = check_undo_supported(ProviderKind::Imap, "acct-1").unwrap_err();
-        assert!(matches!(err, MailWriteError::UndoUnsafeForImapUidReuse(ref a) if a == "acct-1"));
+    fn imap_handle() -> UndoHandle {
+        UndoHandle::ImapMessageId {
+            folder: "Archive".to_string(),
+            message_id: "<a@example.com>".to_string(),
+        }
     }
 
     #[test]
-    fn undo_is_permitted_for_gmail_and_outlook_which_use_stable_global_ids() {
-        assert!(check_undo_supported(ProviderKind::Gmail, "acct-1").is_ok());
-        assert!(check_undo_supported(ProviderKind::Outlook, "acct-1").is_ok());
+    fn imap_undo_uses_the_journaled_message_id() {
+        assert_eq!(
+            undo_handle_for(ProviderKind::Imap, Some(&imap_handle())),
+            Ok(imap_handle())
+        );
+    }
+
+    #[test]
+    fn imap_undo_never_falls_back_to_the_saved_uid() {
+        assert!(undo_handle_for(ProviderKind::Imap, None).is_err());
+        assert!(undo_handle_for(ProviderKind::Imap, Some(&UndoHandle::SameId)).is_err());
+    }
+
+    #[test]
+    fn gmail_and_outlook_undo_reuse_their_stable_ids() {
+        for kind in [ProviderKind::Gmail, ProviderKind::Outlook] {
+            assert_eq!(undo_handle_for(kind, None), Ok(UndoHandle::SameId));
+            assert_eq!(
+                undo_handle_for(kind, Some(&UndoHandle::SameId)),
+                Ok(UndoHandle::SameId)
+            );
+        }
     }
 }

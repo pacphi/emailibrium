@@ -117,7 +117,7 @@ impl tools::mail_writer::MailWriter for OrchestratorMailWriter {
         &self,
         account_id: &str,
         provider_message_id: &str,
-    ) -> Result<(), tools::mail_writer::MailWriteError> {
+    ) -> Result<email::provider::ArchiveOutcome, tools::mail_writer::MailWriteError> {
         let resolved = self
             .orchestrator
             .provider_factory
@@ -126,7 +126,7 @@ impl tools::mail_writer::MailWriter for OrchestratorMailWriter {
             .map_err(|e| tools::mail_writer::MailWriteError::AccountNotFound(e.to_string()))?;
         resolved
             .provider
-            .archive_message(&resolved.access_token, provider_message_id)
+            .archive_for_undo(&resolved.access_token, provider_message_id)
             .await
             .map_err(|e| tools::mail_writer::MailWriteError::Provider(e.to_string()))
     }
@@ -135,17 +135,21 @@ impl tools::mail_writer::MailWriter for OrchestratorMailWriter {
         &self,
         account_id: &str,
         provider_message_id: &str,
-    ) -> Result<(), tools::mail_writer::MailWriteError> {
+        undo: Option<&email::provider::UndoHandle>,
+    ) -> Result<email::provider::RestoreOutcome, tools::mail_writer::MailWriteError> {
         let resolved = self
             .orchestrator
             .provider_factory
             .provider_for(account_id)
             .await
             .map_err(|e| tools::mail_writer::MailWriteError::AccountNotFound(e.to_string()))?;
-        tools::mail_writer::check_undo_supported(resolved.kind, account_id)?;
+        let handle = match tools::mail_writer::undo_handle_for(resolved.kind, undo) {
+            Ok(handle) => handle,
+            Err(why) => return Ok(email::provider::RestoreOutcome::Skipped(why)),
+        };
         resolved
             .provider
-            .unarchive_message(&resolved.access_token, provider_message_id)
+            .restore_from_archive(&resolved.access_token, provider_message_id, &handle)
             .await
             .map_err(|e| tools::mail_writer::MailWriteError::Provider(e.to_string()))
     }
