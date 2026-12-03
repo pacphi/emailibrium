@@ -22,6 +22,8 @@
 //!   leave the message in All Mail. Anything it could not remove is printed.
 //!
 //! Output names the move strategy and label path the server actually used.
+//! On Gmail it also says whether a keyword written by the keyword label path
+//! shows up as a Gmail label (`X-GM-LABELS`), reported as a fixed phrase.
 //! Credentials and raw server text are never printed.
 
 #[path = "fake_imap/mod.rs"]
@@ -144,6 +146,9 @@ struct Report {
     keywords_kept: bool,
     label_path: &'static str,
     gmail: bool,
+    /// Gmail only: whether a keyword written by the keyword label path
+    /// shows up in the message's `X-GM-LABELS` (that is, as a Gmail label).
+    gmail_keyword_label: &'static str,
     created: Vec<String>,
     left_behind: Vec<String>,
     new_parents: Vec<String>,
@@ -265,6 +270,31 @@ async fn snapshot(sess: &mut ImapSession, n: &Names) -> BTreeMap<String, Vec<Vec
     out
 }
 
+/// The message's Gmail labels (`X-GM-LABELS`), or `None` if they can't be
+/// read. Read-only: `EXAMINE` and a `FETCH` that sets no flags.
+async fn gmail_labels(sess: &mut ImapSession, mailbox: &str, uid: u32) -> Option<Vec<String>> {
+    sess.examine(mailbox).await.ok()?;
+    let fetches = sess
+        .uid_fetch(uid.to_string(), "X-GM-LABELS")
+        .await
+        .ok()?
+        .try_collect::<Vec<_>>()
+        .await
+        .ok()?;
+    let labels = fetches.iter().find_map(|f| f.gmail_labels())?;
+    Some(labels.iter().map(|l| l.to_string()).collect())
+}
+
+/// Does the keyword `kind` appear among the message's Gmail labels? Only a
+/// fixed phrase is reported, never the server's label text.
+fn classify_gmail_keyword(labels: Option<Vec<String>>, kind: &str) -> &'static str {
+    match labels {
+        None => "could not read X-GM-LABELS",
+        Some(labels) if labels.iter().any(|l| l == kind) => "keyword IS a Gmail label",
+        Some(_) => "keyword is NOT a Gmail label",
+    }
+}
+
 /// `Some(exists)` from LIST, or `None` when LIST itself failed (unknown).
 async fn mailbox_exists(sess: &mut ImapSession, name: &str) -> Option<bool> {
     let stream = sess.list(Some(""), Some(name)).await.ok()?;
@@ -347,6 +377,12 @@ async fn round_trip(
         (ProviderProfile::ProtonBridge, _) => "Labels/ copies",
         (_, true) => "keywords",
         (_, false) => "folder",
+    };
+
+    report.gmail_keyword_label = if report.gmail && still_in_scratch {
+        classify_gmail_keyword(gmail_labels(sess, &n.scratch, uid).await, &n.kind)
+    } else {
+        "not checked"
     };
 
     if still_in_scratch {
@@ -481,6 +517,9 @@ async fn live_imap_round_trip() -> Result<(), LiveError> {
         "live conformance OK: move strategy = {}, keywords kept = {}, label path = {}, gmail = {}",
         report.move_strategy, report.keywords_kept, report.label_path, report.gmail
     );
+    if report.gmail {
+        eprintln!("gmail keyword check: {}", report.gmail_keyword_label);
+    }
     eprintln!("created and removed: {:?}", report.created);
     if !report.left_behind.is_empty() {
         eprintln!(
@@ -572,6 +611,61 @@ async fn harness_round_trips_outlook_on_the_fake() {
         .expect("round trip");
     assert_eq!(report.label_path, "folder");
     assert_eq!(report.move_strategy, "UIDPLUS");
+    assert_cleaned(&server, &report);
+}
+
+#[test]
+fn gmail_keyword_check_reports_only_fixed_phrases() {
+    let kind = "Kind/EmailibriumTestabc";
+    assert_eq!(
+        classify_gmail_keyword(Some(vec!["Inbox-ish".into(), kind.into()]), kind),
+        "keyword IS a Gmail label"
+    );
+    assert_eq!(
+        classify_gmail_keyword(Some(vec!["Emailibrium-Conformance-abc".into()]), kind),
+        "keyword is NOT a Gmail label"
+    );
+    assert_eq!(
+        classify_gmail_keyword(Some(Vec::new()), kind),
+        "keyword is NOT a Gmail label"
+    );
+    // A prefix or a different case is not the same label.
+    assert_eq!(
+        classify_gmail_keyword(Some(vec!["Kind/EmailibriumTest".into()]), kind),
+        "keyword is NOT a Gmail label"
+    );
+    assert_eq!(
+        classify_gmail_keyword(None, kind),
+        "could not read X-GM-LABELS"
+    );
+}
+
+#[tokio::test]
+async fn non_gmail_servers_skip_the_gmail_keyword_check() {
+    let server = fake(&["MOVE", "UIDPLUS"], Some("\\Seen \\Deleted \\*")).await;
+    let report = run_round_trip(&fake_settings(&server, ProviderProfile::Generic))
+        .await
+        .expect("round trip");
+    assert!(!report.gmail);
+    assert_eq!(report.gmail_keyword_label, "not checked");
+    assert_cleaned(&server, &report);
+}
+
+#[tokio::test]
+async fn gmail_keyword_check_runs_and_fails_soft_when_labels_are_unreadable() {
+    // The fake advertises X-GM-EXT-1 but can't answer X-GM-LABELS: the run
+    // must still pass and say so, not claim a result it didn't see.
+    let server = fake(
+        &["MOVE", "UIDPLUS", "X-GM-EXT-1"],
+        Some("\\Seen \\Deleted \\*"),
+    )
+    .await;
+    let report = run_round_trip(&fake_settings(&server, ProviderProfile::Generic))
+        .await
+        .expect("round trip");
+    assert!(report.gmail);
+    assert_eq!(report.label_path, "keywords");
+    assert_eq!(report.gmail_keyword_label, "could not read X-GM-LABELS");
     assert_cleaned(&server, &report);
 }
 
