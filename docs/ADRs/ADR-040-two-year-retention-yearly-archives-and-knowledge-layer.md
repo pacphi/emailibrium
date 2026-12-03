@@ -385,6 +385,7 @@ Rough size, at the plan's rate (one experienced engineer with Claude Code, in Ru
 - The archive becomes the only copy of old mail. Key custody (OD-4) and a second copy (OD-5) become real obligations for the user.
 - Gmail's day cap turns each first export into a multi-day job.
 - New code in `encryption.rs`, a security-sensitive module.
+- Local OCR (OD-6) needs Tesseract installed on the machine, a system dependency the rest of the app does not have. The first OCR run over 10+ years of mail is slow. If OCR runs as the proposed background job (§6), search works before it finishes.
 - The plan's "never delete" promise is gone, and user docs must say so plainly when A2 ships.
 
 **Neutral**
