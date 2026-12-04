@@ -27,8 +27,18 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 out="${2:-$root/backend/target/gmail-archive-probe.txt}"
 mkdir -p "$(dirname "$out")"
 
+# Without a real terminal, `read -s` cannot hide typing (for example when
+# the command is started from an app's chat box): refuse rather than echo
+# the password. Echo is also turned off explicitly and always restored.
+if [ ! -t 0 ] || [ ! -t 2 ]; then
+  echo "Run this in a terminal window: it cannot hide the password here." >&2
+  exit 2
+fi
 printf 'App password for %s (not shown): ' "$user" >&2
-IFS= read -rs password
+trap 'stty echo 2>/dev/null || true' EXIT INT TERM
+stty -echo
+IFS= read -r password
+stty echo
 echo >&2
 
 export EMAILIBRIUM_TEST_IMAP_HOST=imap.gmail.com
