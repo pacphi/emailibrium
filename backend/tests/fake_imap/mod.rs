@@ -463,8 +463,15 @@ async fn serve_connection(
                     names
                 };
                 for name in names {
+                    // Gmail's special-use mailboxes carry their RFC 6154
+                    // attribute; everything else has none.
+                    let attrs = match name.as_str() {
+                        "[Gmail]/All Mail" => "\\All",
+                        "[Gmail]/Trash" => "\\Trash",
+                        _ => "",
+                    };
                     writer
-                        .write_all(format!("* LIST () \"/\" \"{name}\"\r\n").as_bytes())
+                        .write_all(format!("* LIST ({attrs}) \"/\" \"{name}\"\r\n").as_bytes())
                         .await?;
                 }
                 writer
@@ -489,8 +496,13 @@ async fn serve_connection(
                 // `APPEND <mailbox> [flags] [date] {<n>}`: send a continuation,
                 // read exactly <n> bytes of literal, then the trailing CRLF.
                 let (name, size) = match rest.rsplit_once(" {") {
-                    Some((name, size)) => (
-                        name.trim().trim_matches('"').to_string(),
+                    Some((head, size)) => (
+                        // The mailbox is the first word (or quoted string);
+                        // optional flags and a date follow it and are ignored.
+                        match head.trim().strip_prefix('"') {
+                            Some(quoted) => quoted.split('"').next().unwrap_or("").to_string(),
+                            None => head.split_whitespace().next().unwrap_or("").to_string(),
+                        },
                         size.trim_end_matches('}').parse::<usize>().unwrap_or(0),
                     ),
                     None => (String::new(), 0),
