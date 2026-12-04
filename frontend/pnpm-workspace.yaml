@@ -49,7 +49,7 @@ overrides:
   # <= 8.5.22: incomplete fix — attacker-controlled sourceMappingURL still reads
   # arbitrary .map files when `from` is unset (GHSA-fxqj-rqcc-2cmp), supersedes
   # the 8.5.18 pin above
-  "postcss@<8.5.23": "8.5.25"
+  "postcss@<8.5.23": "8.5.34"
   # nanoid < 3.3.18 (3.x line, pulled in transitively via postcss): custom
   # generators can loop indefinitely when size is zero (GHSA-2v37-7h3g-55p8)
   "nanoid@<3.3.18": "3.3.18"
