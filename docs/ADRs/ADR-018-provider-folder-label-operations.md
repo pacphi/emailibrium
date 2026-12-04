@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-03-25
+- **Updated**: 2026-12-04 — On Gmail over IMAP, archive now moves the message into All Mail (Gmail's own Archive) and undo copies it back, found by Gmail's message id. A live probe on fastnsilver showed there is no "Archive" mailbox there. See section 8, "Archiving on Gmail".
 - **Updated**: 2026-12-03 — IMAP undo of an archive now finds the message by its `Message-ID` header, not the UID saved before the move. See section 8, "Undoing an archive".
 - **Updated**: 2026-12-02 — On Gmail over IMAP, labels are now written as real Gmail labels (`X-GM-LABELS`), not IMAP keywords. A live run on fastnsilver showed that a keyword written on Gmail is not a Gmail label. See section 8.
 - **Updated**: 2026-10-29 — IMAP is now built: single-message moves that never erase other mail, and a label strategy per IMAP provider (mail-agent milestone 6). See section 8.
@@ -128,7 +129,14 @@ A `Generic` mailbox keeps keywords when its `PERMANENTFLAGS` contains `\*`, name
 3. `restore_from_archive` selects the journaled folder (not the current archive setting), searches `HEADER Message-ID`, and re-reads each hit, because that search is a case-insensitive substring match (RFC 3501 section 6.4.4). It moves the message back only when exactly one message has exactly that id; none or several is a skip with a reason, and nothing moves.
 4. A skipped message stays in the journal entry, so a later undo can retry it; the entry is marked undone once nothing is left. A journal row with no saved `Message-ID` (written before this change) is skipped for IMAP, never acted on by UID. Gmail and Outlook ids survive an archive, so their undo still uses the same id.
 
-The local `emails` row keeps the UID from before the archive. After an undo, the message has another new UID, so it must be re-synced before it can be archived again; until then, archiving it is a skip, not a silent no-op.
+**Archiving on Gmail.** Every IMAP account is configured with the archive folder "Archive", but a Gmail account has no such mailbox, so a move there fails. A live probe on one synthetic message in fastnsilver's Inbox (`backend/tests/live_gmail_archive_probe.rs`, 4 Dec 2026) showed that `UID MOVE` from INBOX to All Mail takes the message out of the Inbox with no label added, which is what Gmail's Archive button does. `UID COPY` from All Mail back to INBOX restores it with nothing moved or expunged out of All Mail. Gmail's message id (`X-GM-MSGID`) and the All Mail UID stayed the same throughout; the INBOX UID changed. So, on a server that offers `X-GM-EXT-1` (decided by Chris, 4 Dec 2026):
+
+1. `archive_message` and `archive_for_undo` move the message into the mailbox with the `\All` attribute (RFC 6154), found by attribute because its name depends on the account's language. If there is none, `archive_message` fails and `archive_for_undo` leaves the message in place with a reason.
+2. `archive_for_undo` records the All Mail mailbox name and the message's `X-GM-MSGID`, not its `Message-ID`.
+3. `restore_from_archive` selects that mailbox, runs `UID SEARCH X-GM-MSGID`, and `UID COPY`s the one hit to INBOX. No hit, or more than one, is a skip with a reason.
+4. Journal rows written before this change (folder "Archive", `Message-ID`) still restore by the `Message-ID` path above.
+
+The local `emails` row keeps the UID from before the archive. After an undo, the message has another new UID, and the next sync currently stores it as a second row next to the old one (`imap_resync_after_undo_keeps_one_row_per_message` pins this; the fix is not yet decided). Until then, archiving the old row again is a skip, not a silent no-op.
 
 A provider-adapter conformance suite (`backend/tests/provider_conformance.rs`) applies the same labels on every profile against an in-process fake IMAP server and checks that undo restores the same mailbox state, and that archive → unarchive does too under each move strategy.
 

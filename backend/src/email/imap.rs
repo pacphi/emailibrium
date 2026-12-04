@@ -1116,6 +1116,139 @@ impl ImapProvider {
         Ok(())
     }
 
+    /// Gmail's All Mail mailbox, found by its RFC 6154 `\All` attribute:
+    /// its name ("[Gmail]/All Mail", "[Google Mail]/All Mail", or a
+    /// translation) depends on the account. `None` if no mailbox has it.
+    async fn all_mail_mailbox(session: &mut ImapSession) -> Result<Option<String>, ProviderError> {
+        let names: Vec<async_imap::types::Name> = session
+            .list(Some(""), Some("*"))
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("LIST failed: {e}")))?
+            .try_collect()
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("LIST stream failed: {e}")))?;
+        Ok(names
+            .iter()
+            .find(|n| {
+                n.attributes()
+                    .iter()
+                    .any(|a| matches!(a, async_imap::types::NameAttribute::All))
+            })
+            .map(|n| n.name().to_string()))
+    }
+
+    /// Gmail's message id (`X-GM-MSGID`) for one UID in the selected
+    /// mailbox; it stays the same through every move and copy. `None` if
+    /// the UID is not there.
+    async fn gmail_msgid(
+        session: &mut ImapSession,
+        uid: &str,
+    ) -> Result<Option<u64>, ProviderError> {
+        let fetches = session
+            .uid_fetch(uid, "X-GM-MSGID")
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("UID FETCH failed: {e}")))?
+            .try_collect::<Vec<async_imap::types::Fetch>>()
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("FETCH stream failed: {e}")))?;
+        Ok(fetches.iter().find_map(|f| f.gmail_msg_id()).copied())
+    }
+
+    /// Where `archive_message` sends mail: All Mail on Gmail (moving there
+    /// is Gmail's own Archive; there is no "Archive" mailbox), else the
+    /// configured archive folder.
+    async fn archive_target(&self, session: &mut ImapSession) -> Result<String, ProviderError> {
+        if Self::is_gmail(session).await? {
+            Self::all_mail_mailbox(session).await?.ok_or_else(|| {
+                ProviderError::ConfigError(
+                    "Gmail account has no All Mail mailbox (\\All) to archive into".into(),
+                )
+            })
+        } else {
+            Ok(self.config.archive_folder.clone())
+        }
+    }
+
+    /// Gmail half of `archive_for_undo`: move the UID from the selected
+    /// mailbox into All Mail (Gmail's own Archive) and record Gmail's
+    /// message id, which undo searches for. A UID no longer there, or an
+    /// account with no All Mail, is a skip with nothing moved.
+    async fn archive_gmail_for_undo(
+        &self,
+        session: &mut ImapSession,
+        id: &str,
+    ) -> Result<ArchiveOutcome, ProviderError> {
+        let mailbox = &self.config.mailbox;
+        let Some(gm_msgid) = Self::gmail_msgid(session, id).await? else {
+            return Ok(ArchiveOutcome::Skipped(format!(
+                "UID {id} is no longer in '{mailbox}' (it may have moved since the last sync)"
+            )));
+        };
+        let Some(all_mail) = Self::all_mail_mailbox(session).await? else {
+            return Ok(ArchiveOutcome::Skipped(format!(
+                "this Gmail account has no All Mail mailbox to archive into; UID {id} left in \
+                 '{mailbox}'"
+            )));
+        };
+        // LIST ended the SELECT's response; re-select before the move.
+        session
+            .select(mailbox)
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("SELECT failed: {e}")))?;
+        Self::move_uid(session, id, &all_mail).await?;
+        Ok(ArchiveOutcome::Archived(UndoHandle::GmailAllMail {
+            folder: all_mail,
+            gm_msgid,
+        }))
+    }
+
+    /// Undo a Gmail archive: find the message in All Mail by Gmail's
+    /// message id and `UID COPY` it to the Inbox, which gives it the Inbox
+    /// label back. Nothing is moved or expunged out of All Mail (live probe,
+    /// 4 Dec 2026). No match, or more than one, is a skip.
+    async fn restore_gmail_from_all_mail(
+        &self,
+        folder: &str,
+        gm_msgid: u64,
+    ) -> Result<RestoreOutcome, ProviderError> {
+        self.validate_config()?;
+        let mut session = self.connect().await?;
+        session
+            .select(folder)
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("SELECT '{folder}' failed: {e}")))?;
+        let mut hits: Vec<u32> = session
+            .uid_search(format!("X-GM-MSGID {gm_msgid}"))
+            .await
+            .map_err(|e| ProviderError::RequestFailed(format!("UID SEARCH failed: {e}")))?
+            .into_iter()
+            .collect();
+        hits.sort_unstable();
+        let outcome = match hits.as_slice() {
+            [] => RestoreOutcome::Skipped(format!(
+                "no message in '{folder}' has Gmail id {gm_msgid}; it may have been deleted since"
+            )),
+            [uid] => {
+                session
+                    .uid_copy(uid.to_string(), &self.config.mailbox)
+                    .await
+                    .map_err(|e| {
+                        ProviderError::RequestFailed(format!(
+                            "UID COPY to '{}' failed: {e}",
+                            self.config.mailbox
+                        ))
+                    })?;
+                RestoreOutcome::Restored
+            }
+            many => RestoreOutcome::Skipped(format!(
+                "{} messages in '{folder}' have Gmail id {gm_msgid}; nothing restored",
+                many.len()
+            )),
+        };
+        let _ = session.logout().await;
+        Ok(outcome)
+    }
+
     /// Read the RFC 822 `Message-ID` of a message in the currently-selected
     /// mailbox, by UID, in the header's on-the-wire `<...>` form. Says which
     /// way it failed, so a caller can skip a message instead of erroring.
@@ -1664,7 +1797,8 @@ impl EmailProvider for ImapProvider {
         self.validate_config()?;
 
         let (mut session, _) = self.connect_and_select().await?;
-        Self::move_uid(&mut session, id, &self.config.archive_folder).await?;
+        let target = self.archive_target(&mut session).await?;
+        Self::move_uid(&mut session, id, &target).await?;
 
         let _ = session.logout().await;
         Ok(())
@@ -1828,6 +1962,11 @@ impl EmailProvider for ImapProvider {
 
         let (mut session, _) = self.connect_and_select().await?;
         let mailbox = &self.config.mailbox;
+        if Self::is_gmail(&mut session).await? {
+            let outcome = self.archive_gmail_for_undo(&mut session, id).await;
+            let _ = session.logout().await;
+            return outcome;
+        }
         let folder = &self.config.archive_folder;
         let outcome = match Self::lookup_message_id(&mut session, id).await? {
             MessageIdLookup::NoSuchUid => ArchiveOutcome::Skipped(format!(
@@ -1864,6 +2003,9 @@ impl EmailProvider for ImapProvider {
         _id: &str,
         handle: &UndoHandle,
     ) -> Result<RestoreOutcome, ProviderError> {
+        if let UndoHandle::GmailAllMail { folder, gm_msgid } = handle {
+            return self.restore_gmail_from_all_mail(folder, *gm_msgid).await;
+        }
         let UndoHandle::ImapMessageId { folder, message_id } = handle else {
             return Err(ProviderError::ConfigError(
                 "IMAP undo needs the message's Message-ID; a UID saved before the move \

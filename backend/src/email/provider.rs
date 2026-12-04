@@ -34,12 +34,24 @@ pub struct FolderOrLabel {
 /// same id (`SameId`). An IMAP UID is not: it is a number inside one
 /// folder, and a move gives the message a new one. So an IMAP archive
 /// records the message's `Message-ID` header and the folder it was moved
-/// to, and undo searches that folder for it.
+/// to, and undo searches that folder for it. Gmail over IMAP archives into
+/// All Mail and records Gmail's own message id (`X-GM-MSGID`), which stays
+/// the same through every move (live probe, 4 Dec 2026).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UndoHandle {
     SameId,
-    ImapMessageId { folder: String, message_id: String },
+    ImapMessageId {
+        folder: String,
+        message_id: String,
+    },
+    /// Gmail over IMAP: the message was moved into All Mail (`folder`, the
+    /// mailbox with the `\All` attribute, whose name depends on the
+    /// account's language). Undo copies it back to the Inbox.
+    GmailAllMail {
+        folder: String,
+        gm_msgid: u64,
+    },
 }
 
 /// Result of [`EmailProvider::archive_for_undo`].
@@ -207,9 +219,9 @@ pub trait EmailProvider: Send + Sync {
                 self.unarchive_message(access_token, id).await?;
                 Ok(RestoreOutcome::Restored)
             }
-            UndoHandle::ImapMessageId { .. } => Err(ProviderError::ConfigError(
-                "this provider cannot restore by Message-ID".into(),
-            )),
+            UndoHandle::ImapMessageId { .. } | UndoHandle::GmailAllMail { .. } => Err(
+                ProviderError::ConfigError("this provider cannot restore an IMAP archive".into()),
+            ),
         }
     }
 

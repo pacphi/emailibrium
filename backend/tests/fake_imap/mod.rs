@@ -137,6 +137,20 @@ impl FixtureMessage {
         self
     }
 
+    /// Gmail's message id (`X-GM-MSGID`). A real Gmail keeps it the same
+    /// in every mailbox and through every move and copy (live probe,
+    /// 4 Dec 2026); here it is a hash of the raw message, which `UID COPY`
+    /// and `UID MOVE` carry unchanged.
+    pub fn gm_msgid(&self) -> u64 {
+        // FNV-1a, kept below 2^63 like Gmail's ids.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in self.raw.bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h >> 1
+    }
+
     /// Extract the raw value of the `Message-ID` header (angle brackets
     /// included), used by `HEADER Message-ID "<id>"` search matching.
     fn message_id(&self) -> Option<String> {
@@ -711,6 +725,16 @@ async fn handle_uid_search(
                     .collect()
             })
             .unwrap_or_default()
+        } else if let Some(id) = upper.trim().strip_prefix("X-GM-MSGID ") {
+            let wanted: u64 = id.trim().parse().unwrap_or(0);
+            mb.map(|mb| {
+                mb.messages
+                    .iter()
+                    .filter(|m| m.gm_msgid() == wanted)
+                    .map(|m| m.uid)
+                    .collect()
+            })
+            .unwrap_or_default()
         } else if upper.trim() == "DELETED" {
             mb.map(|mb| {
                 mb.messages
@@ -761,7 +785,7 @@ async fn handle_uid_fetch(
         .trim_end_matches(')');
     let items_upper = items_spec.to_ascii_uppercase();
 
-    if items_upper.contains("X-GM-LABELS") {
+    if items_upper.contains("X-GM-LABELS") || items_upper.contains("X-GM-MSGID") {
         return fetch_gmail_labels(
             tag,
             uidset,
@@ -853,8 +877,9 @@ async fn handle_uid_fetch(
     Ok(())
 }
 
-/// `UID FETCH <uid-set> (X-GM-LABELS)` on an `X-GM-EXT-1` server: one
-/// labels-only untagged `FETCH` per message, never touching `\Seen`. Any
+/// `UID FETCH <uid-set> (X-GM-LABELS X-GM-MSGID)` (either or both) on an
+/// `X-GM-EXT-1` server: one untagged `FETCH` per message with just those
+/// items, never touching `\Seen`. Any
 /// other server, or a mix with body items, is answered `BAD`.
 async fn fetch_gmail_labels(
     tag: &str,
@@ -883,17 +908,20 @@ async fn fetch_gmail_labels(
                     .enumerate()
                     .filter(|(_, m)| wanted.contains(&m.uid))
                     .map(|(idx, m)| {
-                        let labels = m
-                            .gmail_labels
-                            .iter()
-                            .map(|l| format!("\"{l}\""))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        format!(
-                            "* {} FETCH (UID {} X-GM-LABELS ({labels}))\r\n",
-                            idx + 1,
-                            m.uid
-                        )
+                        let mut items = format!("UID {}", m.uid);
+                        if items_upper.contains("X-GM-LABELS") {
+                            let labels = m
+                                .gmail_labels
+                                .iter()
+                                .map(|l| format!("\"{l}\""))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            items.push_str(&format!(" X-GM-LABELS ({labels})"));
+                        }
+                        if items_upper.contains("X-GM-MSGID") {
+                            items.push_str(&format!(" X-GM-MSGID {}", m.gm_msgid()));
+                        }
+                        format!("* {} FETCH ({items})\r\n", idx + 1)
                     })
                     .collect()
             })

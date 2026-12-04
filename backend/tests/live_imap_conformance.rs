@@ -321,6 +321,24 @@ async fn mailbox_exists(sess: &mut ImapSession, name: &str) -> Option<bool> {
     Some(names.iter().any(|m| m.name() == name))
 }
 
+async fn all_mail_mailbox(sess: &mut ImapSession) -> Option<String> {
+    let names = sess
+        .list(Some(""), Some("*"))
+        .await
+        .ok()?
+        .try_collect::<Vec<_>>()
+        .await
+        .ok()?;
+    names
+        .iter()
+        .find(|m| {
+            m.attributes()
+                .iter()
+                .any(|a| matches!(a, NameAttribute::All))
+        })
+        .map(|m| m.name().to_string())
+}
+
 async fn trash_mailbox(sess: &mut ImapSession) -> Option<String> {
     let names = sess
         .list(Some(""), Some("*"))
@@ -439,19 +457,42 @@ async fn round_trip(
         .archive_message("unused", &uid.to_string())
         .await
         .map_err(|_| LiveError::Stage("archive"))?;
-    let archived = one(
-        find(sess, &n.archive, &n.message_id).await,
-        "locate archived",
-    )?;
-    ImapProvider::new(config(s, &n.archive, &n.archive))
-        .move_message(
-            "unused",
-            &archived.to_string(),
-            &n.scratch,
-            MoveKind::Folder,
-        )
-        .await
-        .map_err(|_| LiveError::Stage("move back from archive"))?;
+    if gmail {
+        // Gmail archives into All Mail (found by its `\All` attribute);
+        // copying back is the proven undo, and nothing leaves All Mail
+        // (live probe, 4 Dec 2026).
+        let all_mail = all_mail_mailbox(sess)
+            .await
+            .ok_or(LiveError::Stage("find All Mail"))?;
+        let archived = one(
+            find(sess, &all_mail, &n.message_id).await,
+            "locate archived in All Mail",
+        )?;
+        if find(sess, &n.scratch, &n.message_id).await.is_empty() {
+            sess.select(&all_mail)
+                .await
+                .map_err(|_| LiveError::Stage("select All Mail"))?;
+            sess.uid_copy(archived.to_string(), &n.scratch)
+                .await
+                .map_err(|_| LiveError::Stage("copy back from All Mail"))?;
+        } else {
+            return Err(LiveError::Stage("archive left the message in place"));
+        }
+    } else {
+        let archived = one(
+            find(sess, &n.archive, &n.message_id).await,
+            "locate archived",
+        )?;
+        ImapProvider::new(config(s, &n.archive, &n.archive))
+            .move_message(
+                "unused",
+                &archived.to_string(),
+                &n.scratch,
+                MoveKind::Folder,
+            )
+            .await
+            .map_err(|_| LiveError::Stage("move back from archive"))?;
+    }
     if snapshot(sess, n, gmail).await != before {
         return Err(LiveError::RoundTripMismatch("archive"));
     }
@@ -680,11 +721,15 @@ async fn non_gmail_servers_skip_the_gmail_label_check() {
 async fn harness_round_trips_gmail_labels_on_the_fake() {
     // A Gmail-like fake: the run writes real Gmail labels, sees the Kind
     // label in X-GM-LABELS, undoes it, and removes every mailbox it made.
-    let server = fake(
+    let mut seed = HashMap::new();
+    seed.insert("INBOX".to_string(), Vec::new());
+    seed.insert("[Gmail]/All Mail".to_string(), Vec::new());
+    let server = FakeImapServer::spawn_with_mailboxes_and_capabilities(
+        seed,
         &["MOVE", "UIDPLUS", "X-GM-EXT-1"],
-        Some("\\Seen \\Deleted \\*"),
     )
     .await;
+    server.set_permanent_flags("\\Seen \\Deleted \\*");
     let report = run_round_trip(&fake_settings(&server, ProviderProfile::Generic))
         .await
         .expect("round trip");
