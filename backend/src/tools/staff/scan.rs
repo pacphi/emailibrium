@@ -113,15 +113,20 @@ pub async fn scan_mail_with_ids(
             crate::tools::readonly::db_error("Scanning mail for a write candidate set", e)
         })?;
 
-    Ok(rows
-        .into_iter()
-        .map(|r| Candidate {
-            email_id: r.id.clone(),
-            provider_message_id: r.message_id.unwrap_or(r.id),
-            from_addr: r.from_addr,
-            received_at: r.received_at.and_utc(),
-        })
-        .collect())
+    Ok(rows.into_iter().map(Candidate::from).collect())
+}
+
+impl From<CandidateRow> for Candidate {
+    fn from(row: CandidateRow) -> Self {
+        let provider_message_id =
+            crate::db::provider_message_id(&row.id, row.message_id.as_deref()).to_owned();
+        Candidate {
+            email_id: row.id,
+            provider_message_id,
+            from_addr: row.from_addr,
+            received_at: row.received_at.and_utc(),
+        }
+    }
 }
 
 /// Classify every row matching the scope, excluding soft-deleted, spam and
@@ -212,5 +217,41 @@ mod tests {
         // field at all, so a caller cannot forward one even by accident.
         fn assert_no_body(_: &ScannedMessage) {}
         let _ = assert_no_body;
+    }
+
+    fn candidate_row(message_id: Option<&str>) -> CandidateRow {
+        CandidateRow {
+            id: "42".into(),
+            message_id: message_id.map(str::to_owned),
+            from_addr: "sender@example.com".into(),
+            received_at: chrono::NaiveDateTime::default(),
+        }
+    }
+
+    #[test]
+    fn a_candidate_names_the_message_by_its_stored_message_id() {
+        let repointed = Candidate::from(candidate_row(Some("gm-77")));
+        assert_eq!(
+            (
+                repointed.email_id.as_str(),
+                repointed.provider_message_id.as_str()
+            ),
+            ("42", "gm-77")
+        );
+    }
+
+    #[test]
+    fn a_candidate_with_no_stored_message_id_uses_the_row_id() {
+        for none_stored in [None, Some("")] {
+            let candidate = Candidate::from(candidate_row(none_stored));
+            assert_eq!(
+                (
+                    candidate.email_id.as_str(),
+                    candidate.provider_message_id.as_str()
+                ),
+                ("42", "42"),
+                "stored message_id: {none_stored:?}"
+            );
+        }
     }
 }

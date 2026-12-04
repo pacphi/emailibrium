@@ -586,21 +586,35 @@ async fn get_thread(
     }))
 }
 
-/// Look up the account_id for an email so we can resolve the provider.
-async fn get_email_account_id(
-    state: &AppState,
+/// Where a stored email lives on its provider.
+struct ProviderRef {
+    /// The owning account, which resolves the provider and its token.
+    account_id: String,
+    /// The ID that provider knows the message by — the argument for every
+    /// `EmailProvider` call. Local reads and writes keep the row's own `id`.
+    message_id: String,
+}
+
+/// Look up an email's account and provider message ID
+/// ([`crate::db::provider_message_id`]) so a handler can act on the provider.
+async fn get_email_provider_ref(
+    conn: &DatabaseConnection,
     email_id: &str,
-) -> Result<String, (StatusCode, String)> {
-    let row: Option<(String,)> = emails::Entity::find()
+) -> Result<ProviderRef, (StatusCode, String)> {
+    let row: Option<(String, Option<String>)> = emails::Entity::find()
         .select_only()
         .column(emails::Column::AccountId)
+        .column(emails::Column::MessageId)
         .filter(emails::Column::Id.eq(email_id))
         .into_tuple()
-        .one(&state.orm)
+        .one(conn)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    row.map(|(aid,)| aid)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Email not found".to_string()))
+    row.map(|(account_id, message_id)| ProviderRef {
+        message_id: crate::db::provider_message_id(email_id, message_id.as_deref()).to_owned(),
+        account_id,
+    })
+    .ok_or_else(|| (StatusCode::NOT_FOUND, "Email not found".to_string()))
 }
 
 /// POST /api/v1/emails/:id/archive — archive on provider + update local DB.
@@ -611,9 +625,11 @@ async fn archive_email(
     debug!(email_id = %id, "Archiving email");
 
     // Try to archive on the provider (best-effort).
-    if let Ok(account_id) = get_email_account_id(&state, &id).await {
-        if let Ok((provider, token, _)) = resolve_provider_and_token(&state, &account_id).await {
-            if let Err(e) = provider.archive_message(&token, &id).await {
+    if let Ok(target) = get_email_provider_ref(&state.orm, &id).await {
+        if let Ok((provider, token, _)) =
+            resolve_provider_and_token(&state, &target.account_id).await
+        {
+            if let Err(e) = provider.archive_message(&token, &target.message_id).await {
                 debug!(email_id = %id, "Provider archive failed (continuing locally): {e}");
             }
         }
@@ -661,9 +677,14 @@ async fn star_email(
         .unwrap_or(false);
 
     // Star/unstar on the provider (best-effort).
-    if let Ok(account_id) = get_email_account_id(&state, &id).await {
-        if let Ok((provider, token, _)) = resolve_provider_and_token(&state, &account_id).await {
-            if let Err(e) = provider.star_message(&token, &id, new_starred).await {
+    if let Ok(target) = get_email_provider_ref(&state.orm, &id).await {
+        if let Ok((provider, token, _)) =
+            resolve_provider_and_token(&state, &target.account_id).await
+        {
+            if let Err(e) = provider
+                .star_message(&token, &target.message_id, new_starred)
+                .await
+            {
                 debug!(email_id = %id, "Provider star failed (continuing locally): {e}");
             }
         }
@@ -695,9 +716,14 @@ async fn mark_read_email(
     debug!(email_id = %id, read = body.read, "Marking email read/unread");
 
     // Sync to provider (best-effort).
-    if let Ok(account_id) = get_email_account_id(&state, &id).await {
-        if let Ok((provider, token, _)) = resolve_provider_and_token(&state, &account_id).await {
-            if let Err(e) = provider.mark_read(&token, &id, body.read).await {
+    if let Ok(target) = get_email_provider_ref(&state.orm, &id).await {
+        if let Ok((provider, token, _)) =
+            resolve_provider_and_token(&state, &target.account_id).await
+        {
+            if let Err(e) = provider
+                .mark_read(&token, &target.message_id, body.read)
+                .await
+            {
                 debug!(email_id = %id, "Provider mark_read failed (continuing locally): {e}");
             }
         }
@@ -736,11 +762,12 @@ async fn delete_email(
     } else {
         // Soft-delete: mark as trash.
         // Try to move to trash on provider (best-effort).
-        if let Ok(account_id) = get_email_account_id(&state, &id).await {
-            if let Ok((provider, token, _)) = resolve_provider_and_token(&state, &account_id).await
+        if let Ok(target) = get_email_provider_ref(&state.orm, &id).await {
+            if let Ok((provider, token, _)) =
+                resolve_provider_and_token(&state, &target.account_id).await
             {
                 if let Err(e) = provider
-                    .move_message(&token, &id, "TRASH", MoveKind::Folder)
+                    .move_message(&token, &target.message_id, "TRASH", MoveKind::Folder)
                     .await
                 {
                     debug!(email_id = %id, "Provider trash failed (continuing locally): {e}");
@@ -787,9 +814,11 @@ async fn remove_attachment_files(
 /// Hard-delete a single email: best-effort provider delete, then remove locally.
 async fn hard_delete_email(state: &AppState, email_id: &str) -> Result<(), (StatusCode, String)> {
     // Best-effort: permanently delete from the provider before removing locally.
-    if let Ok(account_id) = get_email_account_id(state, email_id).await {
-        if let Ok((provider, token, _)) = resolve_provider_and_token(state, &account_id).await {
-            if let Err(e) = provider.delete_message(&token, email_id).await {
+    if let Ok(target) = get_email_provider_ref(&state.orm, email_id).await {
+        if let Ok((provider, token, _)) =
+            resolve_provider_and_token(state, &target.account_id).await
+        {
+            if let Err(e) = provider.delete_message(&token, &target.message_id).await {
                 debug!(email_id = %email_id, "Provider permanent delete failed (continuing locally): {e}");
             }
         }
@@ -817,10 +846,12 @@ async fn spam_email(
     debug!(email_id = %id, "Marking email as spam");
 
     // Move to spam on provider (best-effort).
-    if let Ok(account_id) = get_email_account_id(&state, &id).await {
-        if let Ok((provider, token, _)) = resolve_provider_and_token(&state, &account_id).await {
+    if let Ok(target) = get_email_provider_ref(&state.orm, &id).await {
+        if let Ok((provider, token, _)) =
+            resolve_provider_and_token(&state, &target.account_id).await
+        {
             if let Err(e) = provider
-                .move_message(&token, &id, "SPAM", MoveKind::Folder)
+                .move_message(&token, &target.message_id, "SPAM", MoveKind::Folder)
                 .await
             {
                 debug!(email_id = %id, "Provider spam move failed (continuing locally): {e}");
@@ -847,10 +878,12 @@ async fn unspam_email(
     debug!(email_id = %id, "Removing email from spam");
 
     // Move back to inbox on provider (best-effort).
-    if let Ok(account_id) = get_email_account_id(&state, &id).await {
-        if let Ok((provider, token, _)) = resolve_provider_and_token(&state, &account_id).await {
+    if let Ok(target) = get_email_provider_ref(&state.orm, &id).await {
+        if let Ok((provider, token, _)) =
+            resolve_provider_and_token(&state, &target.account_id).await
+        {
             if let Err(e) = provider
-                .move_message(&token, &id, "INBOX", MoveKind::Folder)
+                .move_message(&token, &target.message_id, "INBOX", MoveKind::Folder)
                 .await
             {
                 debug!(email_id = %id, "Provider unspam move failed (continuing locally): {e}");
@@ -877,10 +910,12 @@ async fn restore_email(
     debug!(email_id = %id, "Restoring email from trash");
 
     // Move back to inbox on provider (best-effort).
-    if let Ok(account_id) = get_email_account_id(&state, &id).await {
-        if let Ok((provider, token, _)) = resolve_provider_and_token(&state, &account_id).await {
+    if let Ok(target) = get_email_provider_ref(&state.orm, &id).await {
+        if let Ok((provider, token, _)) =
+            resolve_provider_and_token(&state, &target.account_id).await
+        {
             if let Err(e) = provider
-                .move_message(&token, &id, "INBOX", MoveKind::Folder)
+                .move_message(&token, &target.message_id, "INBOX", MoveKind::Folder)
                 .await
             {
                 debug!(email_id = %id, "Provider restore move failed (continuing locally): {e}");
@@ -1029,9 +1064,16 @@ async fn move_email(
 
     let (provider, token, _) = resolve_provider_and_token(&state, &body.account_id).await?;
 
-    // Move on the provider.
+    // Move on the provider, which knows the message by its provider ID. The local
+    // updates below keep the row's own `id`.
+    let provider_message_id = crate::db::provider_message_id_or_local(&state.orm, &id).await;
     provider
-        .move_message(&token, &id, &body.target_id, body.kind.clone())
+        .move_message(
+            &token,
+            &provider_message_id,
+            &body.target_id,
+            body.kind.clone(),
+        )
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Move failed: {e}")))?;
 
@@ -1438,13 +1480,13 @@ async fn reply_email(
 ) -> Result<Json<SendEmailResponse>, (StatusCode, String)> {
     debug!(email_id = %id, "Replying to email");
 
-    let account_id = get_email_account_id(&state, &id).await?;
-    let (provider, token, _) = resolve_provider_and_token(&state, &account_id).await?;
+    let target = get_email_provider_ref(&state.orm, &id).await?;
+    let (provider, token, _) = resolve_provider_and_token(&state, &target.account_id).await?;
 
     let message_id = provider
         .reply_to_message(
             &token,
-            &id,
+            &target.message_id,
             req.body_text.as_deref(),
             req.body_html.as_deref(),
         )
@@ -1452,7 +1494,7 @@ async fn reply_email(
         .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Reply failed: {e}")))?;
 
     // Trigger a delta sync so the sent reply appears via the canonical ingestion path.
-    let _ = super::ingestion::sync_emails_from_provider(&state, &account_id).await;
+    let _ = super::ingestion::sync_emails_from_provider(&state, &target.account_id).await;
 
     Ok(Json(SendEmailResponse { message_id }))
 }
@@ -1471,16 +1513,16 @@ async fn forward_email(
 ) -> Result<Json<SendEmailResponse>, (StatusCode, String)> {
     debug!(email_id = %id, to = %req.to, "Forwarding email");
 
-    let account_id = get_email_account_id(&state, &id).await?;
-    let (provider, token, _) = resolve_provider_and_token(&state, &account_id).await?;
+    let target = get_email_provider_ref(&state.orm, &id).await?;
+    let (provider, token, _) = resolve_provider_and_token(&state, &target.account_id).await?;
 
     let message_id = provider
-        .forward_message(&token, &id, &req.to)
+        .forward_message(&token, &target.message_id, &req.to)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Forward failed: {e}")))?;
 
     // Trigger a delta sync so the forwarded message appears via the canonical ingestion path.
-    let _ = super::ingestion::sync_emails_from_provider(&state, &account_id).await;
+    let _ = super::ingestion::sync_emails_from_provider(&state, &target.account_id).await;
 
     Ok(Json(SendEmailResponse { message_id }))
 }
@@ -2160,5 +2202,45 @@ mod tests {
         assert!(!sql.to_uppercase().contains("COLLATE"), "{sql}");
         assert!(sql.contains("LOWER(\"category\") = 'work'"), "{sql}");
         assert!(sql.contains("LOWER(\"folder\") = 'inbox'"), "{sql}");
+    }
+
+    #[tokio::test]
+    async fn provider_ref_names_the_message_by_its_stored_message_id() {
+        let conn = fresh_conn().await;
+        seed(
+            &conn,
+            Seed {
+                id: "42",
+                account_id: "acct-imap",
+                ..Seed::default()
+            },
+        )
+        .await;
+
+        // No `message_id` stored: the row's own id is the provider's.
+        let plain = get_email_provider_ref(&conn, "42").await.expect("row");
+        assert_eq!(
+            (plain.account_id.as_str(), plain.message_id.as_str()),
+            ("acct-imap", "42")
+        );
+
+        // A stored `message_id` that differs from the row id wins.
+        emails::Entity::update_many()
+            .col_expr(emails::Column::MessageId, Expr::value("gm-77"))
+            .filter(emails::Column::Id.eq("42"))
+            .exec(&conn)
+            .await
+            .expect("store a message_id");
+        let repointed = get_email_provider_ref(&conn, "42").await.expect("row");
+        assert_eq!(
+            (repointed.account_id.as_str(), repointed.message_id.as_str()),
+            ("acct-imap", "gm-77")
+        );
+
+        let missing = get_email_provider_ref(&conn, "no-such-row").await;
+        assert_eq!(
+            missing.err().map(|(status, _)| status),
+            Some(StatusCode::NOT_FOUND)
+        );
     }
 }

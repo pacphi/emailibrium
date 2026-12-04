@@ -298,6 +298,69 @@ pub async fn update_email_state(
     Ok(result.rows_affected)
 }
 
+// ---------------------------------------------------------------------------
+// Provider message ID resolver
+// ---------------------------------------------------------------------------
+
+/// The ID a mail provider knows a stored email by: `emails.message_id` when it
+/// holds a value, else `emails.id`.
+///
+/// ONE copy on purpose. Every `EmailProvider` call that names a stored email
+/// takes its ID from here (or from the two lookups below), so there is a single
+/// rule to follow for a row whose two columns differ. Local reads and writes
+/// (filters, state updates, attachment paths, logs) keep using `emails.id`.
+///
+/// A NULL and an empty `message_id` both mean "none stored" — a row restored
+/// from a backup carries no `message_id` at all.
+pub fn provider_message_id<'a>(id: &'a str, message_id: Option<&'a str>) -> &'a str {
+    match message_id {
+        Some(stored) if !stored.is_empty() => stored,
+        _ => id,
+    }
+}
+
+/// [`provider_message_id`] for one stored email, read from the database.
+///
+/// `Ok(None)` means no row has that `id`.
+pub async fn lookup_provider_message_id(
+    conn: &sea_orm::DatabaseConnection,
+    email_id: &str,
+) -> Result<Option<String>, sea_orm::DbErr> {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+
+    use entities::emails;
+
+    let row: Option<(Option<String>,)> = emails::Entity::find()
+        .select_only()
+        .column(emails::Column::MessageId)
+        .filter(emails::Column::Id.eq(email_id))
+        .into_tuple()
+        .one(conn)
+        .await?;
+
+    Ok(row.map(|(message_id,)| provider_message_id(email_id, message_id.as_deref()).to_owned()))
+}
+
+/// [`lookup_provider_message_id`] for a caller that acts on the provider whether
+/// or not the row can be read: a missing row and a failed read both yield
+/// `email_id` itself.
+pub async fn provider_message_id_or_local(
+    conn: &sea_orm::DatabaseConnection,
+    email_id: &str,
+) -> String {
+    match lookup_provider_message_id(conn, email_id).await {
+        Ok(Some(provider_id)) => provider_id,
+        Ok(None) => email_id.to_owned(),
+        Err(e) => {
+            tracing::warn!(
+                email_id = %email_id,
+                "Could not read the provider message id (using the local id): {e}"
+            );
+            email_id.to_owned()
+        }
+    }
+}
+
 /// Derive `(is_trash, is_spam, folder)` from a comma-separated label string.
 ///
 /// Rules (applied in priority order):
@@ -617,6 +680,91 @@ mod tests {
             ),
             (0, 0, "INBOX", None),
             "the bystander row keeps its defaults untouched"
+        );
+    }
+
+    #[test]
+    fn provider_message_id_prefers_a_stored_message_id_over_the_row_id() {
+        assert_eq!(provider_message_id("row-1", Some("gm-77")), "gm-77");
+        assert_eq!(provider_message_id("row-1", Some("row-1")), "row-1");
+    }
+
+    #[test]
+    fn provider_message_id_falls_back_to_the_row_id_when_none_is_stored() {
+        assert_eq!(provider_message_id("row-1", None), "row-1");
+        assert_eq!(provider_message_id("row-1", Some("")), "row-1");
+    }
+
+    /// Four rows, one per stored shape: a `message_id` that differs from `id`,
+    /// one equal to it, a NULL, and an empty string.
+    async fn conn_with_message_id_shapes() -> sea_orm::DatabaseConnection {
+        use sea_orm::ConnectionTrait;
+
+        let conn = test_sqlite_database().await.sea_orm();
+        apply_sqlite_migrations(
+            &conn,
+            &[include_str!(
+                "../../migrations/sqlite/001_initial_schema.sql"
+            )],
+        )
+        .await
+        .expect("migrate");
+        for (id, message_id) in [
+            ("differs", "'gm-77'"),
+            ("same", "'same'"),
+            ("null", "NULL"),
+            ("empty", "''"),
+        ] {
+            conn.execute_unprepared(&format!(
+                "INSERT INTO emails (id, account_id, provider, message_id, subject, from_addr, \
+                 to_addrs, received_at) VALUES ('{id}', 'acct-1', 'imap', {message_id}, 's', \
+                 'a@x.com', 'b@x.com', '2026-08-01T10:00:00+00:00')"
+            ))
+            .await
+            .expect("seed");
+        }
+        conn
+    }
+
+    #[tokio::test]
+    async fn lookup_provider_message_id_reads_the_stored_message_id_or_the_row_id() {
+        let conn = conn_with_message_id_shapes().await;
+
+        for (id, expected) in [
+            ("differs", Some("gm-77")),
+            ("same", Some("same")),
+            ("null", Some("null")),
+            ("empty", Some("empty")),
+            ("no-such-row", None),
+        ] {
+            assert_eq!(
+                lookup_provider_message_id(&conn, id)
+                    .await
+                    .expect("lookup")
+                    .as_deref(),
+                expected,
+                "looking up {id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_message_id_or_local_uses_the_row_id_when_the_row_cannot_be_read() {
+        let conn = conn_with_message_id_shapes().await;
+        assert_eq!(
+            provider_message_id_or_local(&conn, "differs").await,
+            "gm-77"
+        );
+        assert_eq!(
+            provider_message_id_or_local(&conn, "no-such-row").await,
+            "no-such-row"
+        );
+
+        // A failed read: the table is not there at all.
+        let empty = test_sqlite_database().await.sea_orm();
+        assert_eq!(
+            provider_message_id_or_local(&empty, "differs").await,
+            "differs"
         );
     }
 }

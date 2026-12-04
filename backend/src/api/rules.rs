@@ -215,6 +215,9 @@ struct RuleEmailRow {
     id: String,
     /// Only the run path reads this — it resolves the owning account's provider.
     account_id: String,
+    /// Only the run path reads this — with `id` it gives the ID the provider
+    /// knows the message by ([`crate::db::provider_message_id`]).
+    message_id: Option<String>,
     from_addr: String,
     to_addrs: String,
     subject: String,
@@ -240,6 +243,7 @@ async fn fetch_active_emails(conn: &DatabaseConnection) -> Result<Vec<RuleEmailR
         .select_only()
         .column(emails::Column::Id)
         .column(emails::Column::AccountId)
+        .column(emails::Column::MessageId)
         .column(emails::Column::FromAddr)
         .column(emails::Column::ToAddrs)
         .column(emails::Column::Subject)
@@ -773,6 +777,7 @@ async fn run_rule(
         let RuleEmailRow {
             id: email_id,
             account_id,
+            message_id,
             from_addr,
             to_addrs,
             subject,
@@ -815,24 +820,34 @@ async fn run_rule(
 
         match_count += 1;
 
+        // The provider knows the message by this ID; the local updates below keep
+        // the row's own `email_id`.
+        let provider_message_id = crate::db::provider_message_id(&email_id, message_id.as_deref());
+
         // Apply each action: provider call (best-effort) then local DB update.
         for action in &rule.actions {
             // Provider-level action — errors are logged but don't abort the run.
             if let Ok((provider, token, _)) = resolve_provider_and_token(&state, &account_id).await
             {
                 let provider_result = match action {
-                    RuleAction::Archive => provider.archive_message(&token, &email_id).await,
-                    RuleAction::MarkRead => provider.mark_read(&token, &email_id, true).await,
+                    RuleAction::Archive => {
+                        provider.archive_message(&token, provider_message_id).await
+                    }
+                    RuleAction::MarkRead => {
+                        provider.mark_read(&token, provider_message_id, true).await
+                    }
                     RuleAction::MarkImportant => {
-                        provider.star_message(&token, &email_id, true).await
+                        provider
+                            .star_message(&token, provider_message_id, true)
+                            .await
                     }
                     RuleAction::Delete { permanent: true } => {
-                        provider.delete_message(&token, &email_id).await
+                        provider.delete_message(&token, provider_message_id).await
                     }
                     RuleAction::Delete { .. } => provider
                         .move_message(
                             &token,
-                            &email_id,
+                            provider_message_id,
                             "TRASH",
                             crate::email::provider::MoveKind::Folder,
                         )
@@ -1246,6 +1261,32 @@ mod tests {
         assert_eq!(
             row.received_at.and_utc().to_rfc3339(),
             "2026-01-02T03:07:00+00:00"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_email_rows_carry_the_stored_message_id_for_provider_calls() {
+        let db = fresh_db().await;
+        let conn = db.sea_orm();
+        seed_email(&conn, "e-plain", "a@example.com", at(1), None).await;
+        seed_email(&conn, "e-repointed", "a@example.com", at(2), None).await;
+        emails::Entity::update_many()
+            .col_expr(emails::Column::MessageId, Expr::value("gm-77"))
+            .filter(emails::Column::Id.eq("e-repointed"))
+            .exec(&conn)
+            .await
+            .expect("store a message_id");
+
+        let rows = fetch_active_emails(&conn).await.expect("corpus");
+
+        assert_eq!(
+            rows.iter()
+                .map(|r| (
+                    r.id.as_str(),
+                    crate::db::provider_message_id(&r.id, r.message_id.as_deref())
+                ))
+                .collect::<Vec<_>>(),
+            [("e-repointed", "gm-77"), ("e-plain", "e-plain")]
         );
     }
 

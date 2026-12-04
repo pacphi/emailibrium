@@ -12,11 +12,10 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use serde::{Deserialize, Serialize};
 
 use crate::db::entities::attachments;
-use crate::db::entities::emails;
 use tokio_util::io::ReaderStream;
 use tracing::{debug, warn};
 
@@ -85,26 +84,16 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
-/// Resolve the `message_id` (provider-side) for an email so we can call the
-/// provider attachment API.  Falls back to the email `id` itself when there is
-/// no separate `message_id` column value.
+/// Resolve the provider-side message ID ([`crate::db::provider_message_id`]) for
+/// an email so we can call the provider attachment API.
 async fn get_email_message_id(
     state: &AppState,
     email_id: &str,
 ) -> Result<String, (StatusCode, String)> {
-    let row: Option<(Option<String>,)> = emails::Entity::find()
-        .select_only()
-        .column(emails::Column::MessageId)
-        .filter(emails::Column::Id.eq(email_id))
-        .into_tuple()
-        .one(&state.orm)
+    crate::db::lookup_provider_message_id(&state.orm, email_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    match row {
-        Some((Some(mid),)) if !mid.is_empty() => Ok(mid),
-        Some(_) => Ok(email_id.to_string()),
-        None => Err((StatusCode::NOT_FOUND, "Email not found".to_string())),
-    }
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Email not found".to_string()))
 }
 
 /// Lazy-fetch a single attachment from the provider, cache to disk, and update

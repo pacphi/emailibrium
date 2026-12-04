@@ -548,9 +548,21 @@ impl AccountWorker {
             }
         };
 
+        // The provider knows the message by this ID
+        // (`crate::db::provider_message_id`); the local writes below keep the
+        // row's own `email_id`. Without a local DB handle there is nothing to
+        // read, so the row's ID is the provider's.
+        let provider_message_id = match self.ctx.db {
+            Some(ref db) => crate::db::provider_message_id_or_local(&db.sea_orm(), email_id).await,
+            None => email_id.to_owned(),
+        };
+        let provider_message_id = provider_message_id.as_str();
+
         let result = match &row.action {
             PlanAction::Archive => {
-                let r = provider.archive_message(access_token, email_id).await;
+                let r = provider
+                    .archive_message(access_token, provider_message_id)
+                    .await;
                 if r.is_ok() {
                     if let Some(ref db) = self.ctx.db {
                         mark_archived_locally(db, email_id).await;
@@ -561,7 +573,11 @@ impl AccountWorker {
             PlanAction::AddLabel { .. } => match &row.target {
                 Some(t) => {
                     provider
-                        .label_message(access_token, email_id, std::slice::from_ref(&t.id))
+                        .label_message(
+                            access_token,
+                            provider_message_id,
+                            std::slice::from_ref(&t.id),
+                        )
                         .await
                 }
                 None => Err(ProviderError::ConfigError("addLabel without target".into())),
@@ -573,7 +589,7 @@ impl AccountWorker {
                         crate::cleanup::domain::operation::MoveKind::Label => ProvMoveKind::Label,
                     };
                     provider
-                        .move_message(access_token, email_id, &t.id, pmk)
+                        .move_message(access_token, provider_message_id, &t.id, pmk)
                         .await
                 }
                 None => Err(ProviderError::ConfigError("move without target".into())),
@@ -581,7 +597,9 @@ impl AccountWorker {
             PlanAction::Delete { permanent } => {
                 if *permanent {
                     // Permanent: delete from provider, then remove from local DB.
-                    let r = provider.delete_message(access_token, email_id).await;
+                    let r = provider
+                        .delete_message(access_token, provider_message_id)
+                        .await;
                     if r.is_ok() {
                         if let Some(ref db) = self.ctx.db {
                             delete_locally(db, email_id).await;
@@ -590,7 +608,9 @@ impl AccountWorker {
                     r
                 } else {
                     // Soft delete: archive on provider + mark locally.
-                    let r = provider.archive_message(access_token, email_id).await;
+                    let r = provider
+                        .archive_message(access_token, provider_message_id)
+                        .await;
                     if r.is_ok() {
                         if let Some(ref db) = self.ctx.db {
                             mark_archived_locally(db, email_id).await;
@@ -602,8 +622,16 @@ impl AccountWorker {
             PlanAction::Unsubscribe { .. } => {
                 return self.dispatch_unsubscribe(row).await;
             }
-            PlanAction::MarkRead => provider.mark_read(access_token, email_id, true).await,
-            PlanAction::Star { on } => provider.star_message(access_token, email_id, *on).await,
+            PlanAction::MarkRead => {
+                provider
+                    .mark_read(access_token, provider_message_id, true)
+                    .await
+            }
+            PlanAction::Star { on } => {
+                provider
+                    .star_message(access_token, provider_message_id, *on)
+                    .await
+            }
         };
 
         match result {

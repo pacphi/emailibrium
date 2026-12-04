@@ -1679,4 +1679,268 @@ mod tests {
             PlanStatus::PartiallyApplied
         );
     }
+
+    // Records the message ID the worker hands each provider call.
+    #[derive(Default)]
+    struct RecordingProvider {
+        calls: Mutex<Vec<(&'static str, String)>>,
+    }
+
+    impl RecordingProvider {
+        fn record(
+            &self,
+            call: &'static str,
+            id: &str,
+        ) -> Result<(), crate::email::provider::ProviderError> {
+            self.calls.lock().unwrap().push((call, id.to_owned()));
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl crate::email::provider::EmailProvider for RecordingProvider {
+        async fn authenticate(
+            &self,
+            _: &str,
+        ) -> Result<crate::email::types::OAuthTokens, crate::email::provider::ProviderError>
+        {
+            unreachable!("recording fixture does not authenticate")
+        }
+        async fn refresh_token(
+            &self,
+            _: &str,
+        ) -> Result<crate::email::types::OAuthTokens, crate::email::provider::ProviderError>
+        {
+            unreachable!("recording fixture does not refresh tokens")
+        }
+        async fn list_messages(
+            &self,
+            _: &str,
+            _: &crate::email::types::ListParams,
+        ) -> Result<crate::email::types::EmailPage, crate::email::provider::ProviderError> {
+            unreachable!("recording fixture does not list messages")
+        }
+        async fn get_message(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<crate::email::types::EmailMessage, crate::email::provider::ProviderError>
+        {
+            unreachable!("recording fixture does not fetch messages")
+        }
+        async fn archive_message(
+            &self,
+            _: &str,
+            id: &str,
+        ) -> Result<(), crate::email::provider::ProviderError> {
+            self.record("archive", id)
+        }
+        async fn delete_message(
+            &self,
+            _: &str,
+            id: &str,
+        ) -> Result<(), crate::email::provider::ProviderError> {
+            self.record("delete", id)
+        }
+        async fn label_message(
+            &self,
+            _: &str,
+            id: &str,
+            _: &[String],
+        ) -> Result<(), crate::email::provider::ProviderError> {
+            self.record("label", id)
+        }
+        async fn remove_labels(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[String],
+        ) -> Result<(), crate::email::provider::ProviderError> {
+            unreachable!("recording fixture does not remove labels")
+        }
+        async fn create_label(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<String, crate::email::provider::ProviderError> {
+            unreachable!("recording fixture does not create labels")
+        }
+        async fn move_message(
+            &self,
+            _: &str,
+            id: &str,
+            _: &str,
+            _: crate::email::provider::MoveKind,
+        ) -> Result<(), crate::email::provider::ProviderError> {
+            self.record("move", id)
+        }
+        async fn mark_read(
+            &self,
+            _: &str,
+            id: &str,
+            _: bool,
+        ) -> Result<(), crate::email::provider::ProviderError> {
+            self.record("mark_read", id)
+        }
+        async fn star_message(
+            &self,
+            _: &str,
+            id: &str,
+            _: bool,
+        ) -> Result<(), crate::email::provider::ProviderError> {
+            self.record("star", id)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_worker_names_messages_to_the_provider_by_stored_message_id() {
+        use crate::cleanup::domain::operation::{FolderOrLabel, MoveKind};
+        use crate::db::entities::emails;
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait, QueryOrder, QuerySelect};
+
+        // One pending row per provider call the worker can make, each for its own
+        // email: row `seq` acts on email `e{seq}`.
+        let target = || {
+            Some(FolderOrLabel {
+                id: "Label_1".into(),
+                name: "Receipts".into(),
+                kind: MoveKind::Label,
+            })
+        };
+        let rows: Vec<PlannedOperation> = [
+            (PlanAction::Archive, None),
+            (
+                PlanAction::AddLabel {
+                    kind: MoveKind::Label,
+                },
+                target(),
+            ),
+            (
+                PlanAction::Move {
+                    kind: MoveKind::Label,
+                },
+                target(),
+            ),
+            (PlanAction::Delete { permanent: true }, None),
+            (PlanAction::Delete { permanent: false }, None),
+            (PlanAction::MarkRead, None),
+            (PlanAction::Star { on: true }, None),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (action, target))| {
+            let PlannedOperation::Materialized(mut r) = row(i as u64 + 1, RiskLevel::Low) else {
+                unreachable!()
+            };
+            r.action = action;
+            r.target = target;
+            PlannedOperation::Materialized(r)
+        })
+        .collect();
+        let (mut worker, _repo, plan) = persisted_worker(rows).await;
+
+        // The local mailbox: every email's stored `message_id` differs from its row id.
+        let email_db = crate::db::test_sqlite_database().await;
+        let conn = email_db.sea_orm();
+        crate::db::apply_sqlite_migrations(
+            &conn,
+            &[
+                include_str!("../../../migrations/sqlite/001_initial_schema.sql"),
+                include_str!("../../../migrations/sqlite/016_soft_delete_trash_spam.sql"),
+                include_str!("../../../migrations/sqlite/018_unsubscribe_headers.sql"),
+                include_str!("../../../migrations/sqlite/021_thread_key.sql"),
+                include_str!("../../../migrations/sqlite/027_is_archived.sql"),
+            ],
+        )
+        .await
+        .expect("migrate");
+        for seq in 1..=7 {
+            emails::ActiveModel {
+                id: Set(format!("e{seq}")),
+                account_id: Set("acct-a".to_owned()),
+                provider: Set("imap".to_owned()),
+                message_id: Set(Some(format!("stable-{seq}"))),
+                subject: Set(format!("subject {seq}")),
+                from_addr: Set("sender@example.com".to_owned()),
+                to_addrs: Set("me@example.com".to_owned()),
+                received_at: Set(Utc::now().naive_utc()),
+                labels: Set(Some("INBOX".to_owned())),
+                is_read: Set(Some(false)),
+                is_starred: Set(Some(false)),
+                is_spam: Set(0),
+                is_trash: Set(0),
+                folder: Set("INBOX".to_owned()),
+                is_archived: Set(false),
+                ..Default::default()
+            }
+            .insert(&conn)
+            .await
+            .expect("seed email");
+        }
+
+        let provider = Arc::new(RecordingProvider::default());
+        let resolved = provider.clone();
+        worker.ctx.provider_factory = Arc::new(MockEmailProviderFactory::new(move |_| {
+            Ok(super::super::factory::ResolvedProvider {
+                provider: resolved.clone(),
+                access_token: "test-token".into(),
+                kind: crate::email::types::ProviderKind::Imap,
+            })
+        }));
+        worker.ctx.db = Some(email_db);
+
+        let counts = worker
+            .run(
+                plan.id,
+                RiskMax::High,
+                HashSet::new(),
+                HashSet::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("run worker");
+        assert_eq!(counts.applied, 7, "every row applies");
+
+        let mut calls = provider.calls.lock().unwrap().clone();
+        calls.sort();
+        assert_eq!(
+            calls,
+            [
+                ("archive", "stable-1"),
+                ("archive", "stable-5"),
+                ("delete", "stable-4"),
+                ("label", "stable-2"),
+                ("mark_read", "stable-6"),
+                ("move", "stable-3"),
+                ("star", "stable-7"),
+            ]
+            .map(|(call, id)| (call, id.to_owned())),
+            "the provider is handed the stored message_id, never the row id"
+        );
+
+        // Local writes still find each row by its own id: the two archives are
+        // marked, and the permanent delete removed its row.
+        let local: Vec<(String, bool)> = emails::Entity::find()
+            .select_only()
+            .column(emails::Column::Id)
+            .column(emails::Column::IsArchived)
+            .order_by_asc(emails::Column::Id)
+            .into_tuple()
+            .all(&conn)
+            .await
+            .expect("read back");
+        assert_eq!(
+            local,
+            [
+                ("e1", true),
+                ("e2", false),
+                ("e3", false),
+                ("e5", true),
+                ("e6", false),
+                ("e7", false),
+            ]
+            .map(|(id, archived)| (id.to_owned(), archived)),
+            "local state changes by row id"
+        );
+    }
 }
