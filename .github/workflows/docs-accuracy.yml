@@ -51,7 +51,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
       - name: Install PyYAML
         run: pip install pyyaml
       - name: Every real config key is documented
@@ -64,7 +64,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
       - name: Install PyYAML
         run: pip install pyyaml
       - name: Every real REST route is documented (or explicitly excluded)
@@ -77,6 +77,6 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
       - name: Documented shortcuts match registered shortcuts (bidirectional)
         run: bash scripts/audit/extract-shortcuts.sh
