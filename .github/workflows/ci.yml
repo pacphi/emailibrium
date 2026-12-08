@@ -100,7 +100,7 @@ jobs:
       # jobs mismatch them (nextest's own archiving docs call this out).
       - uses: taiki-e/install-action@v2.87.29
         with:
-          tool: cargo-nextest@0.9.140
+          tool: cargo-nextest@0.9.143
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
@@ -177,7 +177,7 @@ jobs:
       # confusing failure mode nextest's archiving docs warn about.
       - uses: taiki-e/install-action@v2.87.29
         with:
-          tool: cargo-nextest@0.9.140
+          tool: cargo-nextest@0.9.143
       - uses: actions/download-artifact@v8
         with:
           name: nextest-archive
@@ -259,7 +259,7 @@ jobs:
       # Must match rust-build's pinned version exactly — see rust-test.
       - uses: taiki-e/install-action@v2.87.29
         with:
-          tool: cargo-nextest@0.9.140
+          tool: cargo-nextest@0.9.143
       - uses: actions/download-artifact@v8
         with:
           name: nextest-archive
