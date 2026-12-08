@@ -14,7 +14,7 @@ overrides:
   tar@<7.5.21: 7.5.21
   '@babel/core@<7.29.6': 7.29.7
   esbuild@<0.28.1: 0.28.1
-  undici@>=7.0.0 <7.30.1: 7.30.1
+  undici@>=7.0.0 <7.30.1: 7.30.5
   postcss@<8.5.23: 8.5.25
   nanoid@<3.3.18: 3.3.18
   simple-git@<4.0.2: 4.0.2
@@ -1959,6 +1959,7 @@ packages:
   '@tinyhttp/content-disposition@2.2.4':
     resolution: {integrity: sha512-5Kc5CM2Ysn3vTTArBs2vESUt0AQiWZA86yc1TI3B+lxXmtEq133C1nxXNOgnzhrivdPZIh3zLj5gDnZjoLL5GA==}
     engines: {node: '>=12.17.0'}
+    deprecated: No longer maintained. Use content-disposition@3 instead.
 
   '@turbo/darwin-64@2.11.9':
     resolution: {integrity: sha512-OkW+EESJjo248CThWe9DfuUqzGcRwHe1DXKWRw9DSZ0lMkocKbbwNMjWVCiO+WNBcARDM0ibu0c9SbuIe4mw6w==}
