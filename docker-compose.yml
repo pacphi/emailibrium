@@ -263,7 +263,7 @@ services:
     # (https://qdrant.tech/documentation/guides/upgrades/), so an existing
     # qdrant_data volume won't migrate. Remove it and re-index; the vectors
     # are derived from the mail store.
-    image: qdrant/qdrant:v1.20.0@sha256:9bfc89f9914fc14876a88c05270685921a55b8877b254a98bcc1cc2f0a424cd2
+    image: qdrant/qdrant:v1.20.4@sha256:82ffd84c4e2fff9634e7d2ef1e48c17f397585e0f96e6d90362b95c89d8e6439
     container_name: emailibrium-qdrant
     profiles:
       - qdrant # Only starts when: docker compose --profile qdrant up
