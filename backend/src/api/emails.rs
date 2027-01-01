@@ -1062,15 +1062,17 @@ async fn move_email(
         "Moving email"
     );
 
+    // The provider knows the message by its provider ID; the local updates below
+    // keep the row's own `id`. Read it first: a missing row or a failed read ends
+    // the request here, before any connection to the provider is opened.
+    let target = get_email_provider_ref(&state.orm, &id).await?;
+
     let (provider, token, _) = resolve_provider_and_token(&state, &body.account_id).await?;
 
-    // Move on the provider, which knows the message by its provider ID. The local
-    // updates below keep the row's own `id`.
-    let provider_message_id = crate::db::provider_message_id_or_local(&state.orm, &id).await;
     provider
         .move_message(
             &token,
-            &provider_message_id,
+            &target.message_id,
             &body.target_id,
             body.kind.clone(),
         )
@@ -2241,6 +2243,26 @@ mod tests {
         assert_eq!(
             missing.err().map(|(status, _)| status),
             Some(StatusCode::NOT_FOUND)
+        );
+    }
+
+    /// `move_email` reads this before it resolves a provider, so both refusals below end
+    /// the request with nothing sent: a row's own id is never used as a guess.
+    #[tokio::test]
+    async fn provider_ref_refuses_a_missing_row_and_a_failed_read() {
+        let conn = fresh_conn().await;
+        let missing = get_email_provider_ref(&conn, "42").await;
+        assert_eq!(
+            missing.err().map(|(status, _)| status),
+            Some(StatusCode::NOT_FOUND)
+        );
+
+        // No `emails` table at all: the read itself fails.
+        let unreadable = crate::db::test_sqlite_database().await.sea_orm();
+        let failed = get_email_provider_ref(&unreadable, "42").await;
+        assert_eq!(
+            failed.err().map(|(status, _)| status),
+            Some(StatusCode::INTERNAL_SERVER_ERROR)
         );
     }
 }

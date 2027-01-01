@@ -67,7 +67,16 @@ pub enum ArchiveOutcome {
 /// Result of [`EmailProvider::restore_from_archive`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreOutcome {
-    Restored,
+    /// The message is back where sync reads it.
+    Restored {
+        /// The ID the provider knows the message by now, when the restore
+        /// changed it and the new one could be found. An IMAP restore gives
+        /// the message a new UID; the caller saves it so the local row keeps
+        /// pointing at the message (`crate::db::repoint_provider_message_id`).
+        /// `None` means unchanged (Gmail and Outlook ids survive a restore)
+        /// or not found: the message is restored either way.
+        provider_message_id: Option<String>,
+    },
     /// Nothing was moved, because the message could not be found exactly
     /// once. The reason is shown to the user.
     Skipped(String),
@@ -217,7 +226,9 @@ pub trait EmailProvider: Send + Sync {
         match handle {
             UndoHandle::SameId => {
                 self.unarchive_message(access_token, id).await?;
-                Ok(RestoreOutcome::Restored)
+                Ok(RestoreOutcome::Restored {
+                    provider_message_id: None,
+                })
             }
             UndoHandle::ImapMessageId { .. } | UndoHandle::GmailAllMail { .. } => Err(
                 ProviderError::ConfigError("this provider cannot restore an IMAP archive".into()),

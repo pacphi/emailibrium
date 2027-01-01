@@ -341,24 +341,77 @@ pub async fn lookup_provider_message_id(
     Ok(row.map(|(message_id,)| provider_message_id(email_id, message_id.as_deref()).to_owned()))
 }
 
-/// [`lookup_provider_message_id`] for a caller that acts on the provider whether
-/// or not the row can be read: a missing row and a failed read both yield
-/// `email_id` itself.
-pub async fn provider_message_id_or_local(
+/// Point a stored email at the ID its provider knows it by now, after a move
+/// the app made itself gave the message a new one (an IMAP restore puts the
+/// message back under a new UID).
+///
+/// The row keeps its `id`, so its category, vector and history stay with it.
+/// Only `message_id` changes; [`provider_message_id`] then names the message
+/// by the new ID, and sync finds the row again with [`repointed_row_id`].
+///
+/// Returns whether a row was updated. Nothing is updated when the account
+/// already has a row whose `id` is the new ID (sync stored the restored
+/// message before this ran): two rows would then claim one message.
+pub async fn repoint_provider_message_id(
     conn: &sea_orm::DatabaseConnection,
+    account_id: &str,
     email_id: &str,
-) -> String {
-    match lookup_provider_message_id(conn, email_id).await {
-        Ok(Some(provider_id)) => provider_id,
-        Ok(None) => email_id.to_owned(),
-        Err(e) => {
-            tracing::warn!(
-                email_id = %email_id,
-                "Could not read the provider message id (using the local id): {e}"
-            );
-            email_id.to_owned()
-        }
-    }
+    new_provider_id: &str,
+) -> Result<bool, sea_orm::DbErr> {
+    use sea_orm::sea_query::{Expr, ExprTrait, Query};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    use entities::emails;
+
+    let already_stored = Query::select()
+        .expr(Expr::val(1))
+        .from(emails::Entity)
+        .and_where(emails::Column::AccountId.eq(account_id))
+        .and_where(emails::Column::Id.eq(new_provider_id))
+        .to_owned();
+
+    let result = emails::Entity::update_many()
+        .col_expr(emails::Column::MessageId, Expr::value(new_provider_id))
+        .filter(emails::Column::Id.eq(email_id))
+        .filter(emails::Column::AccountId.eq(account_id))
+        .filter(Expr::exists(already_stored).not())
+        .exec(conn)
+        .await?;
+
+    Ok(result.rows_affected > 0)
+}
+
+/// The row a provider message belongs to when that row's `id` is not the
+/// message's own ID: the one row in the account that
+/// [`repoint_provider_message_id`] pointed at `provider_message_id`.
+///
+/// `Ok(None)` when no row was pointed there, and also when more than one
+/// was: the caller then stores the message under its own ID, as it always
+/// has, rather than guess between rows.
+pub async fn repointed_row_id(
+    conn: &sea_orm::DatabaseConnection,
+    account_id: &str,
+    provider_message_id: &str,
+) -> Result<Option<String>, sea_orm::DbErr> {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+
+    use entities::emails;
+
+    let rows: Vec<String> = emails::Entity::find()
+        .select_only()
+        .column(emails::Column::Id)
+        .filter(emails::Column::AccountId.eq(account_id))
+        .filter(emails::Column::MessageId.eq(provider_message_id))
+        .filter(emails::Column::Id.ne(provider_message_id))
+        .limit(2)
+        .into_tuple()
+        .all(conn)
+        .await?;
+
+    Ok(match rows.as_slice() {
+        [only] => Some(only.clone()),
+        _ => None,
+    })
 }
 
 /// Derive `(is_trash, is_spam, folder)` from a comma-separated label string.
@@ -748,23 +801,131 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn provider_message_id_or_local_uses_the_row_id_when_the_row_cannot_be_read() {
-        let conn = conn_with_message_id_shapes().await;
-        assert_eq!(
-            provider_message_id_or_local(&conn, "differs").await,
-            "gm-77"
-        );
-        assert_eq!(
-            provider_message_id_or_local(&conn, "no-such-row").await,
-            "no-such-row"
-        );
+    /// One IMAP row per `(account, id)` given, each with `message_id = id`,
+    /// as sync stores them.
+    async fn conn_with_imap_rows(rows: &[(&str, &str)]) -> sea_orm::DatabaseConnection {
+        use sea_orm::ConnectionTrait;
 
-        // A failed read: the table is not there at all.
-        let empty = test_sqlite_database().await.sea_orm();
+        let conn = test_sqlite_database().await.sea_orm();
+        apply_sqlite_migrations(
+            &conn,
+            &[include_str!(
+                "../../migrations/sqlite/001_initial_schema.sql"
+            )],
+        )
+        .await
+        .expect("migrate");
+        for (account, id) in rows {
+            conn.execute_unprepared(&format!(
+                "INSERT INTO emails (id, account_id, provider, message_id, subject, from_addr, \
+                 to_addrs, received_at) VALUES ('{id}', '{account}', 'imap', '{id}', 's', \
+                 'a@x.com', 'b@x.com', '2026-08-01T10:00:00+00:00')"
+            ))
+            .await
+            .expect("seed");
+        }
+        conn
+    }
+
+    #[tokio::test]
+    async fn repointing_a_row_changes_what_the_provider_is_told_and_nothing_else() {
+        let conn = conn_with_imap_rows(&[("acct-1", "7")]).await;
+
+        assert!(repoint_provider_message_id(&conn, "acct-1", "7", "31")
+            .await
+            .expect("repoint"));
+
         assert_eq!(
-            provider_message_id_or_local(&empty, "differs").await,
-            "differs"
+            lookup_provider_message_id(&conn, "7")
+                .await
+                .expect("lookup")
+                .as_deref(),
+            Some("31"),
+            "the provider is now told the new UID"
+        );
+        assert_eq!(
+            repointed_row_id(&conn, "acct-1", "31")
+                .await
+                .expect("match")
+                .as_deref(),
+            Some("7"),
+            "sync finds the same row by the new UID"
+        );
+        assert_eq!(
+            repointed_row_id(&conn, "acct-1", "7").await.expect("match"),
+            None,
+            "the old UID no longer names the row"
+        );
+    }
+
+    #[tokio::test]
+    async fn repointing_is_refused_when_sync_already_stored_the_new_id() {
+        // Sync ran between the restore and the save, so UID 31 has its own row.
+        let conn = conn_with_imap_rows(&[("acct-1", "7"), ("acct-1", "31")]).await;
+
+        assert!(!repoint_provider_message_id(&conn, "acct-1", "7", "31")
+            .await
+            .expect("repoint"));
+        assert_eq!(
+            lookup_provider_message_id(&conn, "7")
+                .await
+                .expect("lookup")
+                .as_deref(),
+            Some("7"),
+            "row 7 is left as it was"
+        );
+    }
+
+    #[tokio::test]
+    async fn repointing_stays_inside_one_account() {
+        // Another account happens to use the same numbers.
+        let conn = conn_with_imap_rows(&[("acct-1", "7"), ("acct-2", "31"), ("acct-2", "8")]).await;
+
+        assert!(
+            repoint_provider_message_id(&conn, "acct-1", "7", "31")
+                .await
+                .expect("repoint"),
+            "another account's row 31 does not block the save"
+        );
+        assert!(
+            !repoint_provider_message_id(&conn, "acct-1", "8", "40")
+                .await
+                .expect("repoint"),
+            "a row of another account is never re-pointed"
+        );
+        assert_eq!(
+            repointed_row_id(&conn, "acct-2", "31")
+                .await
+                .expect("match"),
+            None,
+            "the other account does not see account 1's re-pointed row"
+        );
+    }
+
+    #[tokio::test]
+    async fn rows_that_were_never_repointed_never_match() {
+        // `message_id == id` is how every provider's sync stores a row.
+        let conn = conn_with_imap_rows(&[("acct-1", "7")]).await;
+        assert_eq!(
+            repointed_row_id(&conn, "acct-1", "7").await.expect("match"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn two_rows_pointed_at_one_id_are_not_guessed_between() {
+        use sea_orm::ConnectionTrait;
+
+        let conn = conn_with_imap_rows(&[("acct-1", "7"), ("acct-1", "8")]).await;
+        conn.execute_unprepared("UPDATE emails SET message_id = '31'")
+            .await
+            .expect("seed the ambiguity");
+
+        assert_eq!(
+            repointed_row_id(&conn, "acct-1", "31")
+                .await
+                .expect("match"),
+            None
         );
     }
 }

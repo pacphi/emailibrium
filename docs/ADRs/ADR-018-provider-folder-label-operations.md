@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-03-25
+- **Updated**: 2026-12-04 — After the app undoes an IMAP archive, the local row now follows the message to its new UID, so the next sync keeps one row. See section 8, "One row per message".
 - **Updated**: 2026-12-04 — On Gmail over IMAP, archive now moves the message into All Mail (Gmail's own Archive) and undo copies it back, found by Gmail's message id. A live probe on fastnsilver showed there is no "Archive" mailbox there. See section 8, "Archiving on Gmail".
 - **Updated**: 2026-12-03 — IMAP undo of an archive now finds the message by its `Message-ID` header, not the UID saved before the move. See section 8, "Undoing an archive".
 - **Updated**: 2026-12-02 — On Gmail over IMAP, labels are now written as real Gmail labels (`X-GM-LABELS`), not IMAP keywords. A live run on fastnsilver showed that a keyword written on Gmail is not a Gmail label. See section 8.
@@ -136,7 +137,14 @@ A `Generic` mailbox keeps keywords when its `PERMANENTFLAGS` contains `\*`, name
 3. `restore_from_archive` selects that mailbox, runs `UID SEARCH X-GM-MSGID`, and `UID COPY`s the one hit to INBOX. No hit, or more than one, is a skip with a reason.
 4. Journal rows written before this change (folder "Archive", `Message-ID`) still restore by the `Message-ID` path above.
 
-The local `emails` row keeps the UID from before the archive. After an undo, the message has another new UID, and the next sync currently stores it as a second row next to the old one (`imap_resync_after_undo_keeps_one_row_per_message` pins this; the fix is not yet decided). Until then, archiving the old row again is a skip, not a silent no-op.
+**One row per message.** Sync creates the local `emails` row with the message's UID as both its `id` and its `message_id`. The `id` never changes. `message_id` is the ID the provider is told: every provider call takes it from one rule, `db::provider_message_id`. An undo gives the message a new UID, so the row has to follow it (stable identity, decided by Chris, 4 Dec 2026):
+
+1. `restore_from_archive` reports the message's new UID in the synced mailbox: on Gmail by `UID SEARCH X-GM-MSGID`, elsewhere by its exact `Message-ID`. It reports none when that lookup fails or does not find exactly one message. The restore has already happened by then, and is never failed for it.
+2. The write tools' undo saves the new UID in the row's `message_id` (`db::repoint_provider_message_id`), unless the account already has a row with that UID as its `id`. The row keeps its `id`, category and vector, and the next archive names the message by the new UID.
+3. IMAP sync looks for the one row of the account whose `message_id` is the listed UID and whose `id` is not (`db::repointed_row_id`, served by the index from migration 035), and writes the message into that row. No such row, or more than one, stores the message under its own UID as before. Gmail-API and Outlook ids never change, so their sync does not do this lookup.
+4. A provider call for a row whose stored ID cannot be read is refused, never sent with the row's own `id` as a guess: the cleanup worker fails that one operation, and `POST /emails/:id/move` returns an error before it connects. An IMAP server answers OK for a UID that no longer exists (RFC 3501 section 6.4.8), so a guessed UID would report a move that never happened.
+
+Not built yet: a move made outside the app (another mail client, or an undo whose new UID could not be read) still leaves the old row behind and a second row for the new UID. A test for it (`imap_resync_after_undo_keeps_one_row_per_message`) is written and failing, but parked and not yet committed. Through the write tools, archiving such an old row again is a skip, not a silent no-op. Points 1 to 4 are tested against the in-process fake IMAP server and SQLite only, not yet against a live mailbox.
 
 A provider-adapter conformance suite (`backend/tests/provider_conformance.rs`) applies the same labels on every profile against an in-process fake IMAP server and checks that undo restores the same mailbox state, and that archive → unarchive does too under each move strategy.
 

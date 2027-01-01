@@ -112,6 +112,33 @@ async fn archive_for_real(
     Ok(outcome)
 }
 
+/// Save the ID a restored message has on the provider now, so the row keeps
+/// naming that message (an IMAP restore gives it a new UID). Never fails the
+/// undo: the message is already back on the mailbox when this runs, and a
+/// row left pointing at the old ID is skipped, not acted on, by a later
+/// archive.
+async fn save_restored_provider_id(
+    ctx: &Arc<ToolContext>,
+    account_id: &str,
+    email_id: &str,
+    new_provider_id: &str,
+) {
+    match crate::db::repoint_provider_message_id(&ctx.conn(), account_id, email_id, new_provider_id)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(
+            email_id = %email_id,
+            "restored, but the new provider id was not saved: the account has no such row, \
+             or sync already stored the restored message as a row of its own"
+        ),
+        Err(e) => tracing::warn!(
+            email_id = %email_id,
+            "restored, but saving the new provider id failed: {e}"
+        ),
+    }
+}
+
 /// Reverse of [`archive_for_real`]: unarchive on the real mailbox first,
 /// then mirror locally (only when the message was really restored).
 async fn unarchive_for_real(
@@ -129,7 +156,13 @@ async fn unarchive_for_real(
                 item.provider_message_id
             ))
         })?;
-    if outcome == RestoreOutcome::Restored {
+    if let RestoreOutcome::Restored {
+        provider_message_id,
+    } = &outcome
+    {
+        if let Some(new_provider_id) = provider_message_id {
+            save_restored_provider_id(ctx, account_id, &item.email_id, new_provider_id).await;
+        }
         set_archived_locally(ctx, &item.email_id, false).await?;
     }
     Ok(outcome)
@@ -174,7 +207,7 @@ async fn restore_all(
     let mut skipped = Vec::new();
     for item in items {
         match unarchive_for_real(ctx, account_id, item).await? {
-            RestoreOutcome::Restored => restored += 1,
+            RestoreOutcome::Restored { .. } => restored += 1,
             RestoreOutcome::Skipped(reason) => {
                 leftovers.push(item.clone());
                 skipped.push(SkippedItem {

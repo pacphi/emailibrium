@@ -1943,4 +1943,129 @@ mod tests {
             "local state changes by row id"
         );
     }
+
+    /// Give `worker` a provider that records every call it receives.
+    fn record_provider_calls(worker: &mut AccountWorker) -> Arc<RecordingProvider> {
+        let provider = Arc::new(RecordingProvider::default());
+        let resolved = provider.clone();
+        worker.ctx.provider_factory = Arc::new(MockEmailProviderFactory::new(move |_| {
+            Ok(super::super::factory::ResolvedProvider {
+                provider: resolved.clone(),
+                access_token: "test-token".into(),
+                kind: crate::email::types::ProviderKind::Imap,
+            })
+        }));
+        provider
+    }
+
+    async fn run_low_risk(worker: &AccountWorker, plan: &CleanupPlan) -> JobCounts {
+        worker
+            .run(
+                plan.id,
+                RiskMax::Low,
+                HashSet::new(),
+                HashSet::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("run worker")
+    }
+
+    // A row's own id can differ from the id the provider knows the message by, so the
+    // worker never guesses: with no stored row to read, the operation fails before the
+    // provider is called, and the rest of the plan still runs.
+    #[tokio::test]
+    async fn the_worker_fails_a_row_whose_email_is_not_stored_and_sends_nothing_for_it() {
+        use crate::db::entities::emails;
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        // Two pending archives, for emails `e1` and `e2`. Only `e2` is stored.
+        let (mut worker, repo, plan) =
+            persisted_worker(vec![row(1, RiskLevel::Low), row(2, RiskLevel::Low)]).await;
+        let email_db = crate::db::test_sqlite_database().await;
+        let conn = email_db.sea_orm();
+        crate::db::apply_sqlite_migrations(
+            &conn,
+            &[
+                include_str!("../../../migrations/sqlite/001_initial_schema.sql"),
+                include_str!("../../../migrations/sqlite/016_soft_delete_trash_spam.sql"),
+                include_str!("../../../migrations/sqlite/018_unsubscribe_headers.sql"),
+                include_str!("../../../migrations/sqlite/021_thread_key.sql"),
+                include_str!("../../../migrations/sqlite/027_is_archived.sql"),
+            ],
+        )
+        .await
+        .expect("migrate");
+        emails::ActiveModel {
+            id: Set("e2".to_owned()),
+            account_id: Set("acct-a".to_owned()),
+            provider: Set("imap".to_owned()),
+            message_id: Set(Some("stable-2".to_owned())),
+            subject: Set("subject 2".to_owned()),
+            from_addr: Set("sender@example.com".to_owned()),
+            to_addrs: Set("me@example.com".to_owned()),
+            received_at: Set(Utc::now().naive_utc()),
+            is_spam: Set(0),
+            is_trash: Set(0),
+            folder: Set("INBOX".to_owned()),
+            is_archived: Set(false),
+            ..Default::default()
+        }
+        .insert(&conn)
+        .await
+        .expect("seed e2");
+        let provider = record_provider_calls(&mut worker);
+        worker.ctx.db = Some(email_db);
+        let mut events = worker.ctx.emitter.subscribe();
+
+        let counts = run_low_risk(&worker, &plan).await;
+
+        assert_eq!((counts.applied, counts.failed), (1, 1));
+        assert_eq!(
+            *provider.calls.lock().unwrap(),
+            vec![("archive", "stable-2".to_owned())],
+            "nothing was sent for the email with no stored row"
+        );
+        let (rows, _) = repo
+            .list_operations(&plan.user_id, plan.id, OpsFilter::default(), None, 10)
+            .await
+            .expect("rows");
+        let statuses: Vec<OperationStatus> = rows
+            .iter()
+            .map(|r| match r {
+                PlannedOperation::Materialized(r) => r.status,
+                other => panic!("unexpected row: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![OperationStatus::Failed, OperationStatus::Applied]
+        );
+        let mut failure_codes = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let ApplyEvent::OpFailed { seq, error, .. } = event {
+                failure_codes.push((seq, error.code));
+            }
+        }
+        assert_eq!(failure_codes, vec![(1, "email_not_found".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn the_worker_fails_a_row_whose_email_cannot_be_read_and_sends_nothing() {
+        let (mut worker, _repo, plan) = persisted_worker(vec![row(1, RiskLevel::Low)]).await;
+        let provider = record_provider_calls(&mut worker);
+        // A local database with no `emails` table: every read of it fails.
+        worker.ctx.db = Some(crate::db::test_sqlite_database().await);
+        let mut events = worker.ctx.emitter.subscribe();
+
+        let counts = run_low_risk(&worker, &plan).await;
+
+        assert_eq!((counts.applied, counts.failed), (0, 1));
+        assert!(
+            provider.calls.lock().unwrap().is_empty(),
+            "nothing was sent to the provider"
+        );
+        assert!(matches!(events.try_recv().expect("failure event"),
+            ApplyEvent::OpFailed { seq: 1, error, .. } if error.code == "provider_id_unreadable"));
+    }
 }

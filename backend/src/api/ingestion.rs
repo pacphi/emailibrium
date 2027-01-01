@@ -406,9 +406,14 @@ pub async fn sync_emails_from_provider(
         );
 
         for msg in &page.messages {
-            let n = upsert_email(&state.orm, account_id, provider_str, msg).await;
+            let (n, row_id) = upsert_email_row(&state.orm, account_id, provider_str, msg).await;
             if n > 0 && !enabled_rules.is_empty() {
-                crate::rules::executor::apply_rules_to_email(&state.db, msg, &enabled_rules).await;
+                crate::rules::executor::apply_rules_to_email(
+                    &state.db,
+                    &as_stored(msg, &row_id),
+                    &enabled_rules,
+                )
+                .await;
             }
             inserted += n;
         }
@@ -792,18 +797,80 @@ async fn upsert_email(
     provider_str: &str,
     msg: &crate::email::types::EmailMessage,
 ) -> u64 {
-    let result = emails::Entity::insert(incoming_email_row(account_id, provider_str, msg))
+    upsert_email_row(conn, account_id, provider_str, msg)
+        .await
+        .0
+}
+
+/// [`upsert_email`], also naming the `id` of the row the message was stored in.
+///
+/// That is `msg.id`, with one exception. An IMAP UID changes when the app restores a message
+/// it archived; the write tool then saves the new UID in the old row's `message_id`
+/// (`crate::db::repoint_provider_message_id`). When sync later meets that new UID, the
+/// message is written into the old row, which keeps its `id`, category and vector, instead of
+/// becoming a second row. Only IMAP is checked: Gmail and Outlook ids never change, so their
+/// rows are stored exactly as before and pay no extra query.
+///
+/// A failed check stores nothing (0, logged): storing the message under its own ID then
+/// could create the duplicate row this exists to prevent, and IMAP re-lists every message
+/// on the next sync.
+async fn upsert_email_row(
+    conn: &DatabaseConnection,
+    account_id: &str,
+    provider_str: &str,
+    msg: &crate::email::types::EmailMessage,
+) -> (u64, String) {
+    let mut row = incoming_email_row(account_id, provider_str, msg);
+    let mut row_id = msg.id.clone();
+
+    if provider_str == crate::email::types::ProviderKind::Imap.as_str() {
+        match crate::db::repointed_row_id(conn, account_id, &msg.id).await {
+            Ok(Some(existing)) => {
+                row.id = Set(existing.clone());
+                row_id = existing;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(
+                    email_id = %msg.id,
+                    "Could not check for a re-pointed row; message skipped this sync: {e}"
+                );
+                return (0, row_id);
+            }
+        }
+    }
+
+    let result = emails::Entity::insert(row)
         .on_conflict(upsert_conflict_action())
         .exec_without_returning(conn)
         .await;
 
-    match result {
+    let stored = match result {
         Ok(rows) if rows > 0 => 1,
         Ok(_) => 0,
         Err(e) => {
             warn!(email_id = %msg.id, "Failed to upsert email: {e}");
             0
         }
+    };
+    (stored, row_id)
+}
+
+/// `msg` as its stored row knows it: the same content under the row's own `id`.
+///
+/// Rule actions write to the local row and find it by `id`, so a message stored in a
+/// re-pointed row (see [`upsert_email_row`]) must be handed to them under that row's `id`.
+fn as_stored<'a>(
+    msg: &'a crate::email::types::EmailMessage,
+    row_id: &str,
+) -> std::borrow::Cow<'a, crate::email::types::EmailMessage> {
+    if msg.id == row_id {
+        std::borrow::Cow::Borrowed(msg)
+    } else {
+        std::borrow::Cow::Owned(crate::email::types::EmailMessage {
+            id: row_id.to_owned(),
+            ..msg.clone()
+        })
     }
 }
 
@@ -1562,9 +1629,15 @@ mod persistence_tests {
     /// In-memory connection carrying the `emails` schema (001 plus the ALTERs from
     /// 016/018/021/027 the entity's columns require) and `sync_state` (004).
     async fn test_conn() -> DatabaseConnection {
-        let conn = crate::db::test_sqlite_database().await.sea_orm();
+        test_db().await.sea_orm()
+    }
+
+    /// [`test_conn`]'s database itself, for code that takes a `Database` (the rules
+    /// executor).
+    async fn test_db() -> crate::db::Database {
+        let db = crate::db::test_sqlite_database().await;
         crate::db::apply_sqlite_migrations(
-            &conn,
+            &db.sea_orm(),
             &[
                 include_str!("../../migrations/sqlite/001_initial_schema.sql"),
                 include_str!("../../migrations/sqlite/004_accounts.sql"),
@@ -1576,7 +1649,7 @@ mod persistence_tests {
         )
         .await
         .expect("migrate");
-        conn
+        db
     }
 
     /// A delivery with every column the upsert writes populated.
@@ -1634,6 +1707,51 @@ mod persistence_tests {
             .await
             .expect("query")
             .expect("row")
+    }
+
+    /// Rows an account holds for one RFC Message-ID (IMAP puts it in `thread_id`).
+    async fn rows_for(
+        conn: &DatabaseConnection,
+        account: &str,
+        rfc_id: &str,
+    ) -> Vec<emails::Model> {
+        emails::Entity::find()
+            .filter(emails::Column::AccountId.eq(account))
+            .filter(emails::Column::ThreadId.eq(rfc_id))
+            .all(conn)
+            .await
+            .expect("query")
+    }
+
+    fn imap_delivery(uid: &str, rfc_id: &str) -> EmailMessage {
+        EmailMessage {
+            thread_id: Some(rfc_id.to_string()),
+            ..delivery(uid)
+        }
+    }
+
+    /// Archive then undo gives the message a new INBOX UID. The next sync must
+    /// find the row it already has, not add a second one beside a ghost.
+    #[tokio::test]
+    async fn imap_resync_after_undo_keeps_one_row_per_message() {
+        let conn = test_conn().await;
+        upsert_email(&conn, "acct-1", "imap", &imap_delivery("7", "m@x.test")).await;
+        // Undo restored it to INBOX as UID 31.
+        upsert_email(&conn, "acct-1", "imap", &imap_delivery("31", "m@x.test")).await;
+
+        let rows = rows_for(&conn, "acct-1", "m@x.test").await;
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+    }
+
+    /// UIDs are numbers inside one mailbox, so two IMAP accounts reuse them.
+    #[tokio::test]
+    async fn two_imap_accounts_with_the_same_uid_keep_separate_rows() {
+        let conn = test_conn().await;
+        upsert_email(&conn, "acct-a", "imap", &imap_delivery("7", "a@x.test")).await;
+        upsert_email(&conn, "acct-b", "imap", &imap_delivery("7", "b@x.test")).await;
+
+        assert_eq!(rows_for(&conn, "acct-a", "a@x.test").await.len(), 1);
+        assert_eq!(rows_for(&conn, "acct-b", "b@x.test").await.len(), 1);
     }
 
     async fn stored(conn: &DatabaseConnection, id: &str) -> emails::Model {
@@ -1862,5 +1980,201 @@ mod persistence_tests {
         assert_eq!(b.history_id, None);
         assert_eq!(b.last_sync_at, None);
         assert_eq!(b.status, "syncing");
+    }
+
+    // -- Stable identity, step 2: sync after an undo the app made itself -------------------
+    //
+    // An IMAP restore gives the message a new UID. The write tool's undo saves it in the old
+    // row's `message_id` (`crate::db::repoint_provider_message_id`, called here exactly as
+    // the tool calls it); sync must then write the message into that row.
+
+    /// How many `emails` rows an account has.
+    async fn row_count(conn: &DatabaseConnection, account_id: &str) -> u64 {
+        use sea_orm::PaginatorTrait;
+
+        emails::Entity::find()
+            .filter(emails::Column::AccountId.eq(account_id))
+            .count(conn)
+            .await
+            .expect("count")
+    }
+
+    /// An IMAP listing of the message with UID `uid`. IMAP puts the RFC `Message-ID` in
+    /// `thread_id`.
+    fn imap_listing(uid: &str, rfc_message_id: &str) -> EmailMessage {
+        EmailMessage {
+            thread_id: Some(rfc_message_id.to_string()),
+            ..delivery(uid)
+        }
+    }
+
+    #[tokio::test]
+    async fn imap_sync_after_the_apps_own_undo_writes_into_the_same_row() {
+        let conn = test_conn().await;
+        upsert_email(&conn, "acct-1", "imap", &imap_listing("7", "m@x.test")).await;
+        // Since its first sync the row has been categorized and embedded.
+        conn.execute_unprepared(
+            "UPDATE emails SET category = 'Newsletters', embedding_status = 'embedded', \
+             vector_id = 'vec-7' WHERE id = '7'",
+        )
+        .await
+        .expect("categorize");
+
+        // The undo restored the message as UID 31 and saved that on the row.
+        assert!(
+            crate::db::repoint_provider_message_id(&conn, "acct-1", "7", "31")
+                .await
+                .expect("save the new UID")
+        );
+
+        // Sync lists the restored message under its new UID; it has been read meanwhile.
+        let mut restored = imap_listing("31", "m@x.test");
+        restored.is_read = true;
+        assert_eq!(
+            upsert_email_row(&conn, "acct-1", "imap", &restored).await,
+            (1, "7".to_string()),
+            "stored in the row the message already had"
+        );
+
+        assert_eq!(row_count(&conn, "acct-1").await, 1, "one message, one row");
+        let row = stored(&conn, "7").await;
+        assert_eq!(row.message_id.as_deref(), Some("31"));
+        assert_eq!(row.category.as_deref(), Some("Newsletters"));
+        assert_eq!(row.embedding_status.as_deref(), Some("embedded"));
+        assert_eq!(row.vector_id.as_deref(), Some("vec-7"));
+        assert_eq!(row.is_read, Some(true), "the listing was written into it");
+
+        // Every later sync lists UID 31 again and still finds the one row.
+        assert_eq!(upsert_email(&conn, "acct-1", "imap", &restored).await, 1);
+        assert_eq!(row_count(&conn, "acct-1").await, 1);
+    }
+
+    #[tokio::test]
+    async fn an_imap_message_no_row_was_pointed_at_is_stored_under_its_own_uid() {
+        let conn = test_conn().await;
+        assert_eq!(
+            upsert_email_row(&conn, "acct-1", "imap", &imap_listing("7", "a@x.test")).await,
+            (1, "7".to_string())
+        );
+        // The same listing again is the ordinary conflict path, not a re-pointed match.
+        assert_eq!(
+            upsert_email_row(&conn, "acct-1", "imap", &imap_listing("7", "a@x.test")).await,
+            (1, "7".to_string())
+        );
+        assert_eq!(row_count(&conn, "acct-1").await, 1);
+    }
+
+    /// Step 2 matches on the UID the app saved, never on the RFC `Message-ID`: two live
+    /// messages can share one (a mailing-list copy and a direct copy).
+    #[tokio::test]
+    async fn two_live_imap_messages_sharing_a_message_id_stay_two_rows() {
+        let conn = test_conn().await;
+        upsert_email(&conn, "acct-1", "imap", &imap_listing("7", "same@x.test")).await;
+        upsert_email(&conn, "acct-1", "imap", &imap_listing("8", "same@x.test")).await;
+        assert_eq!(row_count(&conn, "acct-1").await, 2);
+    }
+
+    /// Gmail-API and Outlook ids never change, so their sync never looks for a re-pointed
+    /// row, even if one had that shape.
+    #[tokio::test]
+    async fn gmail_and_outlook_deliveries_never_merge_into_another_row() {
+        for provider in ["gmail", "outlook"] {
+            let conn = test_conn().await;
+            upsert_email(&conn, "acct-1", provider, &delivery("7")).await;
+            assert!(
+                crate::db::repoint_provider_message_id(&conn, "acct-1", "7", "31")
+                    .await
+                    .expect("force the IMAP-only shape")
+            );
+
+            assert_eq!(
+                upsert_email_row(&conn, "acct-1", provider, &delivery("31")).await,
+                (1, "31".to_string()),
+                "{provider}: stored under its own id"
+            );
+            assert_eq!(row_count(&conn, "acct-1").await, 2, "{provider}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repointed_row_only_matches_inside_its_own_account() {
+        let conn = test_conn().await;
+        upsert_email(&conn, "acct-1", "imap", &imap_listing("7", "a@x.test")).await;
+        assert!(
+            crate::db::repoint_provider_message_id(&conn, "acct-1", "7", "31")
+                .await
+                .expect("save the new UID")
+        );
+
+        // Another account lists a message that happens to have UID 31.
+        assert_eq!(
+            upsert_email_row(&conn, "acct-2", "imap", &imap_listing("31", "b@x.test")).await,
+            (1, "31".to_string())
+        );
+
+        assert_eq!(row_count(&conn, "acct-1").await, 1);
+        assert_eq!(row_count(&conn, "acct-2").await, 1);
+        let untouched = stored(&conn, "7").await;
+        assert_eq!(untouched.account_id, "acct-1");
+        assert_eq!(untouched.thread_id.as_deref(), Some("a@x.test"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_for_a_repointed_row_stores_nothing() {
+        // No `emails` table at all, so the check itself fails.
+        let conn = crate::db::test_sqlite_database().await.sea_orm();
+        assert_eq!(
+            upsert_email_row(&conn, "acct-1", "imap", &imap_listing("31", "m@x.test")).await,
+            (0, "31".to_string())
+        );
+    }
+
+    /// Rule actions write to the local row by `id`. For a message stored in a re-pointed
+    /// row that is the row's `id`, not the UID the message was listed under.
+    #[tokio::test]
+    async fn rules_reach_a_repointed_row_under_its_own_id() {
+        use crate::rules::types::{EmailField, MatchOperator, Rule, RuleAction, RuleCondition};
+
+        let db = test_db().await;
+        let conn = db.sea_orm();
+        upsert_email(&conn, "acct-1", "imap", &imap_listing("7", "m@x.test")).await;
+        assert!(
+            crate::db::repoint_provider_message_id(&conn, "acct-1", "7", "31")
+                .await
+                .expect("save the new UID")
+        );
+        let listed = imap_listing("31", "m@x.test");
+        let (_, row_id) = upsert_email_row(&conn, "acct-1", "imap", &listed).await;
+        let star_everything = Rule {
+            id: "rule-star".to_string(),
+            name: "star".to_string(),
+            description: String::new(),
+            conditions: vec![RuleCondition::FieldMatch {
+                field: EmailField::Subject,
+                operator: MatchOperator::Contains,
+                value: "subject".to_string(),
+            }],
+            actions: vec![RuleAction::MarkImportant],
+            priority: 0,
+            enabled: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let as_row = as_stored(&listed, &row_id);
+        assert_eq!(as_row.id, "7");
+        assert_eq!(as_row.subject, listed.subject, "same message, the row's id");
+        crate::rules::executor::apply_rules_to_email(&db, &as_row, &[star_everything]).await;
+
+        assert_eq!(stored(&conn, "7").await.is_starred, Some(true));
+    }
+
+    #[test]
+    fn a_message_stored_under_its_own_id_is_handed_to_rules_unchanged() {
+        let listed = delivery("7");
+        assert!(matches!(
+            as_stored(&listed, "7"),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }

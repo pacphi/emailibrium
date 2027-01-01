@@ -98,11 +98,17 @@ async fn apply_undo_reapply_round_trip_follows_the_new_uids() {
         .restore_from_archive("unused", "7", &h)
         .await
         .expect("restore");
-    assert_eq!(restored, RestoreOutcome::Restored);
     assert_eq!(server.mailbox_uids(ARCHIVE), vec![1, 2], "the others stay");
     let back = server.mailbox_uids("INBOX");
     assert_eq!(back.len(), 1);
     assert_ne!(back[0], 7, "the restored message has a new INBOX UID");
+    assert_eq!(
+        restored,
+        RestoreOutcome::Restored {
+            provider_message_id: Some(back[0].to_string()),
+        },
+        "undo reports the new INBOX UID, so the local row can follow the message"
+    );
 
     // Re-applying with the stale UID must not report success: nothing has
     // that UID any more, so nothing moves.
@@ -224,13 +230,51 @@ async fn a_search_hit_that_is_not_an_exact_match_is_ignored() {
         .await
         .expect("restore");
 
-    assert_eq!(outcome, RestoreOutcome::Restored);
     assert_eq!(
         server.mailbox_uids(ARCHIVE),
         vec![1],
         "the look-alike stays"
     );
-    assert_eq!(server.mailbox_uids("INBOX").len(), 1);
+    let back = server.mailbox_uids("INBOX");
+    assert_eq!(back.len(), 1);
+    assert_eq!(
+        outcome,
+        RestoreOutcome::Restored {
+            provider_message_id: Some(back[0].to_string()),
+        }
+    );
+}
+
+#[tokio::test]
+async fn undo_reports_no_new_uid_when_the_inbox_already_holds_that_message_id() {
+    // Another Inbox message already carries the same Message-ID. After the
+    // move two Inbox messages match, and undo must not guess which UID the
+    // local row should follow.
+    let server = server(
+        vec![msg(5).with_message_id(Some("<dup@example.com>"))],
+        vec![msg(1).with_message_id(Some("<dup@example.com>"))],
+    )
+    .await;
+    let p = provider(server.addr.port());
+    let h = UndoHandle::ImapMessageId {
+        folder: ARCHIVE.to_string(),
+        message_id: "<dup@example.com>".to_string(),
+    };
+
+    let outcome = p
+        .restore_from_archive("unused", "99", &h)
+        .await
+        .expect("restore");
+
+    assert!(server.mailbox_uids(ARCHIVE).is_empty(), "the move happened");
+    assert_eq!(server.mailbox_uids("INBOX").len(), 2);
+    assert_eq!(
+        outcome,
+        RestoreOutcome::Restored {
+            provider_message_id: None,
+        },
+        "restored, new UID unknown: never an error and never a guess"
+    );
 }
 
 #[tokio::test]
@@ -253,9 +297,15 @@ async fn undo_searches_the_journaled_folder_not_the_current_setting() {
         .await
         .expect("restore");
 
-    assert_eq!(outcome, RestoreOutcome::Restored);
     assert!(server.mailbox_uids("Old Archive").is_empty());
-    assert_eq!(server.mailbox_uids("INBOX").len(), 1);
+    let back = server.mailbox_uids("INBOX");
+    assert_eq!(back.len(), 1);
+    assert_eq!(
+        outcome,
+        RestoreOutcome::Restored {
+            provider_message_id: Some(back[0].to_string()),
+        }
+    );
 }
 
 #[tokio::test]

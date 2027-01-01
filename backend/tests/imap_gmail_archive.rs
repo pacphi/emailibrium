@@ -102,14 +102,56 @@ async fn gmail_undo_copies_back_to_the_inbox_and_keeps_all_mail() {
         .await
         .expect("undo");
 
-    assert_eq!(restored, RestoreOutcome::Restored);
     let back = server.mailbox_uids("INBOX");
     assert_eq!(back.len(), 1, "back in the Inbox");
     assert_ne!(back[0], 7, "with a new INBOX UID, as on Gmail");
     assert_eq!(
+        restored,
+        RestoreOutcome::Restored {
+            provider_message_id: Some(back[0].to_string()),
+        },
+        "undo reports the new INBOX UID, so the local row can follow the message"
+    );
+    assert_eq!(
         server.mailbox_uids(ALL_MAIL).len(),
         1,
         "still in All Mail: copied, never moved or expunged out of it"
+    );
+}
+
+#[tokio::test]
+async fn gmail_undo_reports_no_new_uid_when_two_inbox_messages_share_the_gmail_id() {
+    // The same message is already in the Inbox (same raw message, so the
+    // same Gmail id) when undo copies it back. Two Inbox messages then carry
+    // that id, and undo must not guess which UID the row should follow.
+    let archived = msg(7);
+    let mut already_in_inbox = msg(7);
+    already_in_inbox.uid = 40;
+    let gm_msgid = archived.gm_msgid();
+    assert_eq!(already_in_inbox.gm_msgid(), gm_msgid);
+    let server = gmail(vec![already_in_inbox], Some(vec![archived])).await;
+    let p = provider(server.addr.port());
+    let h = UndoHandle::GmailAllMail {
+        folder: ALL_MAIL.to_string(),
+        gm_msgid,
+    };
+
+    let restored = p
+        .restore_from_archive("unused", "7", &h)
+        .await
+        .expect("undo");
+
+    assert_eq!(
+        server.mailbox_uids("INBOX").len(),
+        2,
+        "the copy still happened"
+    );
+    assert_eq!(
+        restored,
+        RestoreOutcome::Restored {
+            provider_message_id: None,
+        },
+        "restored, new UID unknown: never an error and never a guess"
     );
 }
 

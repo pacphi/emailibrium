@@ -550,10 +550,35 @@ impl AccountWorker {
 
         // The provider knows the message by this ID
         // (`crate::db::provider_message_id`); the local writes below keep the
-        // row's own `email_id`. Without a local DB handle there is nothing to
-        // read, so the row's ID is the provider's.
+        // row's own `email_id`. The two can differ (an IMAP restore gives the
+        // message a new UID), so a row that is missing or cannot be read
+        // fails this one operation before anything is sent to the provider:
+        // the row's own ID may name nothing there, and an IMAP server answers
+        // OK for a UID that is gone. Without a local DB handle there is
+        // nothing to read, so the row's ID is the provider's.
         let provider_message_id = match self.ctx.db {
-            Some(ref db) => crate::db::provider_message_id_or_local(&db.sea_orm(), email_id).await,
+            Some(ref db) => {
+                match crate::db::lookup_provider_message_id(&db.sea_orm(), email_id).await {
+                    Ok(Some(provider_id)) => provider_id,
+                    Ok(None) => {
+                        return Err(DispatchError::Failed(ErrorCode {
+                            code: "email_not_found".into(),
+                            message: format!(
+                                "no stored email {email_id}; nothing was sent to the provider"
+                            ),
+                        }));
+                    }
+                    Err(e) => {
+                        return Err(DispatchError::Failed(ErrorCode {
+                            code: "provider_id_unreadable".into(),
+                            message: format!(
+                                "could not read the provider id of email {email_id}; nothing \
+                                 was sent to the provider: {e}"
+                            ),
+                        }));
+                    }
+                }
+            }
             None => email_id.to_owned(),
         };
         let provider_message_id = provider_message_id.as_str();

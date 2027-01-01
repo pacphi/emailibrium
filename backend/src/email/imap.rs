@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::provider::{
     ArchiveOutcome, EmailProvider, FolderOrLabel, MoveKind, ProviderError, RestoreOutcome,
@@ -1238,7 +1238,12 @@ impl ImapProvider {
                             self.config.mailbox
                         ))
                     })?;
-                RestoreOutcome::Restored
+                // The copy is done, so nothing from here on may fail the restore.
+                RestoreOutcome::Restored {
+                    provider_message_id: self
+                        .restored_uid_by_gm_msgid(&mut session, gm_msgid)
+                        .await,
+                }
             }
             many => RestoreOutcome::Skipped(format!(
                 "{} messages in '{folder}' have Gmail id {gm_msgid}; nothing restored",
@@ -1247,6 +1252,71 @@ impl ImapProvider {
         };
         let _ = session.logout().await;
         Ok(outcome)
+    }
+
+    /// After a Gmail restore, the UID the message now has in the synced
+    /// mailbox (`config.mailbox`), found by Gmail's message id.
+    ///
+    /// Best effort. The restore has already succeeded when this runs, so a
+    /// failed command, no match and more than one match are all `None`: the
+    /// caller reports "restored, new id unknown", never an error.
+    async fn restored_uid_by_gm_msgid(
+        &self,
+        session: &mut ImapSession,
+        gm_msgid: u64,
+    ) -> Option<String> {
+        self.select_synced_mailbox_after_restore(session).await?;
+        match session.uid_search(format!("X-GM-MSGID {gm_msgid}")).await {
+            Ok(hits) => Self::the_only_uid(hits),
+            Err(e) => {
+                warn!("restored, but the search for the new UID failed: {e}");
+                None
+            }
+        }
+    }
+
+    /// [`Self::restored_uid_by_gm_msgid`] for a server that is not Gmail: the
+    /// message is found by its exact `Message-ID`, and two messages sharing
+    /// one are `None`, never a guess.
+    async fn restored_uid_by_message_id(
+        &self,
+        session: &mut ImapSession,
+        message_id: &str,
+    ) -> Option<String> {
+        self.select_synced_mailbox_after_restore(session).await?;
+        match Self::exact_message_id_uids(session, message_id).await {
+            Ok(hits) => Self::the_only_uid(hits),
+            Err(e) => {
+                warn!("restored, but the search for the new UID failed: {e}");
+                None
+            }
+        }
+    }
+
+    /// Select the mailbox sync reads, to look up a restored message's new
+    /// UID. `None` (logged) when the server refuses; never an error, because
+    /// the restore itself is already done.
+    async fn select_synced_mailbox_after_restore(&self, session: &mut ImapSession) -> Option<()> {
+        match session.select(&self.config.mailbox).await {
+            Ok(_) => Some(()),
+            Err(e) => {
+                warn!(
+                    mailbox = %self.config.mailbox,
+                    "restored, but could not select the mailbox to read the new UID: {e}"
+                );
+                None
+            }
+        }
+    }
+
+    /// The one UID in `hits`, as the string sync stores; `None` for no hit
+    /// or more than one.
+    fn the_only_uid(hits: impl IntoIterator<Item = u32>) -> Option<String> {
+        let mut hits = hits.into_iter();
+        match (hits.next(), hits.next()) {
+            (Some(uid), None) => Some(uid.to_string()),
+            _ => None,
+        }
     }
 
     /// Read the RFC 822 `Message-ID` of a message in the currently-selected
@@ -2030,7 +2100,12 @@ impl EmailProvider for ImapProvider {
             )),
             [uid] => {
                 Self::move_uid(&mut session, &uid.to_string(), &self.config.mailbox).await?;
-                RestoreOutcome::Restored
+                // The move is done, so nothing from here on may fail the restore.
+                RestoreOutcome::Restored {
+                    provider_message_id: self
+                        .restored_uid_by_message_id(&mut session, message_id)
+                        .await,
+                }
             }
             many => RestoreOutcome::Skipped(format!(
                 "{} messages in '{folder}' have Message-ID {message_id}; nothing moved, so \

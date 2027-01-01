@@ -54,6 +54,8 @@ struct RecordingProvider {
     unarchived: Mutex<Vec<String>>,
     skip_archive: Mutex<HashSet<String>>,
     skip_restore: Mutex<HashSet<String>>,
+    fail_archive: Mutex<HashSet<String>>,
+    fail_restore: Mutex<HashSet<String>>,
 }
 
 fn fixture_handle(id: &str) -> UndoHandle {
@@ -97,6 +99,11 @@ impl EmailProvider for RecordingProvider {
         access_token: &str,
         id: &str,
     ) -> Result<ArchiveOutcome, ProviderError> {
+        if self.fail_archive.lock().unwrap().contains(id) {
+            return Err(ProviderError::RequestFailed(format!(
+                "connection reset on {id}"
+            )));
+        }
         if self.skip_archive.lock().unwrap().contains(id) {
             return Ok(ArchiveOutcome::Skipped(format!("{id} has no Message-ID")));
         }
@@ -114,11 +121,18 @@ impl EmailProvider for RecordingProvider {
             &fixture_handle(id),
             "undo uses the journaled handle"
         );
+        if self.fail_restore.lock().unwrap().contains(id) {
+            return Err(ProviderError::RequestFailed(format!(
+                "connection reset on {id}"
+            )));
+        }
         if self.skip_restore.lock().unwrap().contains(id) {
             return Ok(RestoreOutcome::Skipped(format!("2 messages share {id}")));
         }
         self.unarchived.lock().unwrap().push(id.to_string());
-        Ok(RestoreOutcome::Restored)
+        Ok(RestoreOutcome::Restored {
+            provider_message_id: None,
+        })
     }
     async fn label_message(
         &self,
@@ -724,6 +738,69 @@ async fn an_imap_row_journaled_before_undo_handles_is_skipped_never_moved() {
     );
     assert!(is_archived(&conn, "old-1").await);
     assert!(is_archived(&conn, "old-2").await);
+}
+
+/// An error partway through an apply must not strand the messages already
+/// moved: each one still needs a journal entry, so undo can bring it back.
+#[tokio::test]
+async fn an_apply_that_errors_midway_keeps_what_moved_undoable() {
+    let db = seeded_db().await;
+    let conn = db.sea_orm();
+    let (ctx, recorder) = ctx_with_recording_provider(db);
+    let key = seed_two_old_and_preview(&conn, &ctx).await;
+    recorder
+        .fail_archive
+        .lock()
+        .unwrap()
+        .insert("provider-old-2".to_string());
+
+    let _ = era_archive_apply_tool(
+        ctx.clone(),
+        EraArchiveApplyRequest {
+            account_id: ACCOUNT_ID.to_string(),
+            batch_key: key.clone(),
+        },
+    )
+    .await;
+    let moved = recorder.archived.lock().unwrap().clone();
+    assert_eq!(
+        moved,
+        vec!["provider-old-1".to_string()],
+        "old-1 moved first"
+    );
+
+    let undone = era_undo(&ctx, &key).await.expect("undo finds what moved");
+    assert_eq!(undone["restored_count"], 1);
+    assert_eq!(
+        *recorder.unarchived.lock().unwrap(),
+        vec!["provider-old-1".to_string()]
+    );
+}
+
+/// An error partway through an undo must not leave the items already
+/// restored in the journal, or a retry would try them again.
+#[tokio::test]
+async fn an_undo_that_errors_midway_does_not_restore_anything_twice() {
+    let db = seeded_db().await;
+    let conn = db.sea_orm();
+    let (ctx, recorder) = ctx_with_recording_provider(db);
+    let key = seed_two_old_and_preview(&conn, &ctx).await;
+    era_apply(&ctx, &key).await;
+    recorder
+        .fail_restore
+        .lock()
+        .unwrap()
+        .insert("provider-old-2".to_string());
+
+    let _ = era_undo(&ctx, &key).await;
+    recorder.fail_restore.lock().unwrap().clear();
+    let _ = era_undo(&ctx, &key).await.expect("retry");
+
+    assert_eq!(
+        *recorder.unarchived.lock().unwrap(),
+        vec!["provider-old-1".to_string(), "provider-old-2".to_string()],
+        "each restored exactly once"
+    );
 }
 
 #[tokio::test]

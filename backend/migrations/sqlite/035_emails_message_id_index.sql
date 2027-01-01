@@ -1,0 +1,16 @@
+-- Migration 035: index for finding an email row by the ID its provider knows
+-- it by (milestone 6, stable identity).
+--
+-- `emails.message_id` holds the provider's ID for the message. For most rows
+-- it equals `emails.id`. It differs after the app restores an IMAP message it
+-- archived: the restore gives the message a new UID, and the write tool saves
+-- that UID here so the row keeps naming the message
+-- (`db::repoint_provider_message_id`).
+--
+-- Sync then asks, for every IMAP message it lists, whether a row of the
+-- account already holds that UID in `message_id` (`db::repointed_row_id`).
+-- Without an index that reads every row of the account for every message.
+--
+-- Plain and non-unique on purpose: nothing here may reject a row. Two rows
+-- pointed at one ID are handled in Rust (no match, never a guess).
+CREATE INDEX IF NOT EXISTS idx_emails_account_message_id ON emails(account_id, message_id);
